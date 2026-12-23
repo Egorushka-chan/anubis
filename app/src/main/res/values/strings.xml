@@ -16,16 +16,15 @@
     <string name="vpn_monitor_notification_title">Anubis: мониторинг активен</string>
     <string name="vpn_monitor_notification_text">Автозаморозка при изменении VPN</string>
     <string name="add_app_sheet_critical_title">Критичные приложения в выборе</string>
-    <string name="add_app_sheet_critical_message">Эти приложения отвечают за ввод текста, звонки, 2FA или являются VPN-клиентами. Их заморозка может заблокировать устройство:</string>
+    <string name="add_app_sheet_blocked">Эти приложения защищены. Добавить их в группу нельзя.</string>
+    <string name="add_app_sheet_vpn_warning">Заморозка этих VPN-клиентов может прервать соединение или помешать подключению. Разрешить изменение группы?</string>
     <string name="add_app_sheet_added_count">Добавлено %1$d приложений</string>
-    <string name="add_app_sheet_no_safe_apps">Нет безопасных приложений для добавления</string>
     <string name="add_app_sheet_add_safe">Добавить только безопасные</string>
-    <string name="add_app_sheet_add_anyway">Добавить все</string>
+    <string name="add_app_sheet_confirm_vpn">Разрешить для VPN-клиентов</string>
     <string name="add_app_sheet_empty_for_add">Нет приложений, подходящих для добавления.</string>
     <string name="add_app_sheet_group_local_auto_full">Без VPN + уведомления</string>
     <string name="add_app_sheet_group_quoted">«%1$s»</string>
     <string name="add_app_sheet_add_to_prefix">Добавить в</string>
-    <string name="add_app_sheet_bullet_package">• %1$s</string>
 
     <string name="app_list_auto_select">Авто-выбор</string>
     <string name="app_list_auto_warning_text">Anubis добавит известные российские приложения без группы в «Без VPN». Существующие назначения сохранятся. Если VPN уже включён и защита активна, новые приложения сразу заморозятся.\n\nПри заморозке большинство лаунчеров уберут иконки с рабочего стола. Приложения и данные сохранятся, но после разморозки ярлыки придётся расставить заново.\n\nМассовая разморозка доступна в разделе «Восстановление» в настройках.</string>

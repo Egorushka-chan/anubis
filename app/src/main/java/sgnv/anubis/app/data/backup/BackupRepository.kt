@@ -1,10 +1,17 @@
 package sgnv.anubis.app.data.backup
 
-import android.content.Context
 import android.content.SharedPreferences
-import androidx.core.content.edit
+import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import sgnv.anubis.app.data.db.AppDatabase
 import sgnv.anubis.app.data.model.AppGroup
-import sgnv.anubis.app.data.repository.AppRepository
+import sgnv.anubis.app.data.model.ManagedApp
+import sgnv.anubis.app.policy.FreezeSafetyPolicy
 import sgnv.anubis.app.settings.AppSettings
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -22,15 +29,17 @@ data class ImportResult(
 }
 
 class BackupRepository(
-    private val context: Context,
-    private val appRepository: AppRepository,
+    private val prefs: SharedPreferences,
+    private val database: AppDatabase,
 ) {
+    private val dao = database.managedAppDao()
+
     suspend fun export(appVersion: String): String {
+        val apps = dao.getAll().groupBy { it.group }
         val groups = AppGroup.entries.associateWith { group ->
-            appRepository.getAppsByGroup(group).map { it.packageName }
+            apps[group].orEmpty().map { it.packageName }
         }
 
-        val prefs = AppSettings.prefs(context)
         val settings = BackupSettings(
             vpnClientPackage = prefs.getString(AppSettings.KEY_VPN_CLIENT_PACKAGE, null)
                 ?.takeIf { it.isNotBlank() },
@@ -49,64 +58,60 @@ class BackupRepository(
         return AppConfigBackupSerializer.toJson(backup)
     }
 
-    suspend fun import(json: String, mode: ImportMode): Result<ImportResult> {
-        val parseResult = AppConfigBackupSerializer.parse(json, mode)
-        val (backup, parseWarnings) = when (parseResult) {
-            is ParseResult.Success -> parseResult.backup to parseResult.warnings
-            is ParseResult.Failure -> return Result.failure(IllegalArgumentException(parseResult.message))
-        }
-        val warnings = parseWarnings.toMutableList()
-
-        // REPLACE wipes everything first so apps that moved out of any group in the
-        // backup also disappear locally. MERGE keeps existing assignments and only
-        // adds packages we don't currently track.
-        if (mode == ImportMode.REPLACE) {
-            for (pkg in appRepository.getAllManagedPackages()) {
-                appRepository.removeApp(pkg)
+    suspend fun import(json: String, mode: ImportMode): Result<ImportResult> = withContext(Dispatchers.IO) {
+        try {
+            when (val parsed = AppConfigBackupSerializer.parse(json, mode)) {
+                is ParseResult.Failure -> Result.failure(IllegalArgumentException(parsed.message))
+                is ParseResult.Success -> Result.success(importBackup(parsed, mode))
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
-
-        val existingBeforeMerge: Set<String> =
-            if (mode == ImportMode.MERGE) appRepository.getAllManagedPackages().toSet() else emptySet()
-
-        val additions = mutableMapOf<AppGroup, Int>().apply {
-            AppGroup.entries.forEach { put(it, 0) }
-        }
-        for ((group, packages) in backup.groups) {
-            for (pkg in packages) {
-                if (mode == ImportMode.MERGE && pkg in existingBeforeMerge) continue
-                appRepository.setAppGroup(pkg, group)
-                additions[group] = (additions[group] ?: 0) + 1
-            }
-        }
-
-        val settingsApplied = applySettings(backup.settings)
-
-        return Result.success(ImportResult(additions, settingsApplied, warnings))
     }
 
-    private fun applySettings(settings: BackupSettings): Int {
-        val prefs = AppSettings.prefs(context)
-        var applied = 0
-        prefs.edit {
-            settings.vpnClientPackage?.let {
-                putString(AppSettings.KEY_VPN_CLIENT_PACKAGE, it)
-                applied++
-            }
-            settings.backgroundMonitoring?.let {
-                putBoolean(AppSettings.KEY_BACKGROUND_MONITORING, it)
-                applied++
-            }
-            settings.freezeOnBoot?.let {
-                putBoolean(AppSettings.KEY_FREEZE_ON_BOOT, it)
-                applied++
-            }
-            settings.launcherSafeMode?.let {
-                putBoolean(AppSettings.KEY_LAUNCHER_SAFE_MODE, it)
-                applied++
+    private suspend fun importBackup(parsed: ParseResult.Success, mode: ImportMode): ImportResult {
+        val warnings = parsed.warnings.toMutableList()
+        val apps = parsed.backup.groups.flatMap { (group, packages) ->
+            packages.mapNotNull { pkg ->
+                if (FreezeSafetyPolicy.canAssign(pkg)) ManagedApp(pkg, group)
+                else {
+                    warnings += "Пропущен защищённый пакет $pkg ($group)"
+                    null
+                }
             }
         }
-        return applied
+        if (mode == ImportMode.REPLACE && apps.isEmpty() && warnings.isNotEmpty()) {
+            throw IllegalArgumentException("Нет доступных назначений. Группы сохранены.\n" + warnings.joinToString("\n"))
+        }
+
+        val settings = ImportSettings(prefs)
+        val caller = currentCoroutineContext()
+        // Do not mistake cancellation while returning from a committed transaction for a rollback.
+        return withContext(NonCancellable) {
+            val result = try {
+                database.withTransaction {
+                    val before = dao.getAll().associate { it.packageName to it.group }
+                    if (mode == ImportMode.REPLACE) dao.deleteAll()
+                    val inserted = dao.insertNew(apps)
+                    val added = apps.filterIndexed { index, _ -> inserted[index] != -1L }
+                    check(mode != ImportMode.REPLACE || added.size == apps.size) { "Не удалось записать все группы" }
+
+                    val after = added.associate { it.packageName to it.group }
+                    val changed = after.keys.firstOrNull { before[it] != after[it] }
+                        ?: before.keys.firstOrNull { mode == ImportMode.REPLACE && it !in after }
+                    val count = settings.apply(parsed.backup.settings, changed, before[changed])
+                    caller.ensureActive()
+                    ImportResult(added.groupingBy { it.group }.eachCount(), count, warnings)
+                }
+            } catch (e: Throwable) {
+                settings.rollback()
+                throw e
+            }
+            settings.finish()
+            result
+        }
     }
 
     private fun SharedPreferences.optBooleanOrNull(key: String): Boolean? =

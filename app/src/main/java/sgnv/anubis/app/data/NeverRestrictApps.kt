@@ -18,6 +18,7 @@ object NeverRestrictApps {
     val packageNames = setOf(
         // Anubis itself - never allow self-freeze
         "sgnv.anubis.app",
+        "sgnv.anubis.app.nightly",
 
         // Keyboards — without them text input stops working
         "com.google.android.inputmethod.latin",       // Gboard

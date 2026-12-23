@@ -1,6 +1,5 @@
 package sgnv.anubis.app.ui.screens
 
-import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,7 +29,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -39,8 +37,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.launch
-import sgnv.anubis.app.policy.FreezeSafetyPolicy
 import sgnv.anubis.app.data.model.AppGroup
 import sgnv.anubis.app.R
 import sgnv.anubis.app.ui.MainViewModel
@@ -61,25 +57,10 @@ fun AddAppSheet(
     val allApps by viewModel.installedApps.collectAsState()
     val context = LocalContext.current
     val pm = context.packageManager
-    val scope = rememberCoroutineScope()
 
     var query by rememberSaveable { mutableStateOf("") }
     var selectedPackages by rememberSaveable { mutableStateOf(setOf<String>()) }
-    var isApplying by remember { mutableStateOf(false) }
     val normalizedQuery = query.trim()
-
-    var pendingNeverRestrict by remember { mutableStateOf<List<String>?>(null) }
-    val dismissNeverRestrictDialog: () -> Unit = { pendingNeverRestrict = null }
-
-    val applySelection: () -> Unit = {
-        val packagesToAssign = selectedPackages.toList()
-        scope.launch {
-            isApplying = true
-            viewModel.setAppsGroup(packagesToAssign, targetGroup)
-            Toast.makeText(context, context.getString(R.string.add_app_sheet_added_count, packagesToAssign.size), Toast.LENGTH_SHORT).show()
-            onDismiss()
-        }
-    }
 
     val candidates = remember(allApps) {
         allApps.filter { !it.isSystem && !it.isDisabled }
@@ -235,21 +216,17 @@ fun AddAppSheet(
             ) {
                 TextButton(
                     onClick = { selectedPackages = emptySet() },
-                    enabled = selectedPackages.isNotEmpty() && !isApplying,
+                    enabled = selectedPackages.isNotEmpty(),
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(stringResource(R.string.common_reset))
                 }
                 Button(
                     onClick = {
-                        val risky = FreezeSafetyPolicy.findProtected(selectedPackages)
-                        if (risky.isNotEmpty()) {
-                            pendingNeverRestrict = risky
-                        } else {
-                            applySelection()
-                        }
+                        viewModel.setAppsGroup(selectedPackages, targetGroup)
+                        onDismiss()
                     },
-                    enabled = selectedPackages.isNotEmpty() && !isApplying,
+                    enabled = selectedPackages.isNotEmpty(),
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(stringResource(R.string.common_done))
@@ -258,61 +235,44 @@ fun AddAppSheet(
             Spacer(Modifier.height(16.dp))
         }
     }
+}
 
-    pendingNeverRestrict?.let { offenders ->
-        AlertDialog(
-            onDismissRequest = dismissNeverRestrictDialog,
-            title = { Text(stringResource(R.string.add_app_sheet_critical_title)) },
-            text = {
-                Column {
-                    Text(
-                        stringResource(R.string.add_app_sheet_critical_message),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    offenders.forEach { pkg ->
-                        Text(
-                            stringResource(R.string.add_app_sheet_bullet_package, pkg),
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
+@Composable
+internal fun AssignmentDialog(viewModel: MainViewModel) {
+    val pending by viewModel.pendingAssignment.collectAsState()
+    val request = pending ?: return
+    AlertDialog(
+        onDismissRequest = viewModel::dismissAssignment,
+        title = { Text(stringResource(R.string.add_app_sheet_critical_title)) },
+        text = {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (request.blocked.isNotEmpty()) {
+                    item { Text(stringResource(R.string.add_app_sheet_blocked)) }
+                    items(request.blocked) { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
-            },
-            confirmButton = {
-                Column(horizontalAlignment = Alignment.End) {
-                    TextButton(onClick = {
-                        val safePackages = selectedPackages.filterNot { it in offenders }
-                        dismissNeverRestrictDialog()
-                        if (safePackages.isEmpty()) {
-                            Toast.makeText(
-                                context,
-                                context.getString(R.string.add_app_sheet_no_safe_apps),
-                                Toast.LENGTH_LONG
-                            ).show()
-                            return@TextButton
-                        }
-                        scope.launch {
-                            isApplying = true
-                            viewModel.setAppsGroup(safePackages, targetGroup)
-                            Toast.makeText(
-                                context,
-                                context.getString(R.string.add_app_sheet_added_count, safePackages.size),
-                                Toast.LENGTH_LONG
-                            ).show()
-                            onDismiss()
-                        }
-                    }) { Text(stringResource(R.string.add_app_sheet_add_safe)) }
-
-                    TextButton(onClick = {
-                        dismissNeverRestrictDialog()
-                        applySelection()
-                    }) { Text(stringResource(R.string.add_app_sheet_add_anyway)) }
-
-                    TextButton(onClick = dismissNeverRestrictDialog) {
-                        Text(stringResource(R.string.common_cancel))
-                    }
+                if (request.clients.isNotEmpty()) {
+                    item { Text(stringResource(R.string.add_app_sheet_vpn_warning)) }
+                    items(request.clients) { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
             }
-        )
-    }
+        },
+        confirmButton = {
+            Column(horizontalAlignment = Alignment.End) {
+                if (request.hasSafeApps) {
+                    TextButton(onClick = { viewModel.confirmAssignment(includeVpn = false) }) {
+                        Text(stringResource(R.string.add_app_sheet_add_safe))
+                    }
+                }
+                if (request.clients.isNotEmpty()) {
+                    TextButton(onClick = { viewModel.confirmAssignment(includeVpn = true) }) {
+                        Text(stringResource(R.string.add_app_sheet_confirm_vpn))
+                    }
+                }
+                TextButton(onClick = viewModel::dismissAssignment) {
+                    val canAdd = request.hasSafeApps || request.clients.isNotEmpty()
+                    Text(stringResource(if (canAdd) R.string.common_cancel else android.R.string.ok))
+                }
+            }
+        }
+    )
 }

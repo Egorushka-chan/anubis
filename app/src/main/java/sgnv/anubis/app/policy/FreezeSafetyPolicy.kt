@@ -8,14 +8,21 @@ import sgnv.anubis.app.vpn.VpnClientType
  */
 object FreezeSafetyPolicy {
 
+    enum class Decision { ALLOW, CONFIRM_VPN, BLOCK }
+
     private val vpnClientPackages: Set<String> = VpnClientType.entries
         .mapTo(mutableSetOf()) { it.packageName }
 
-    fun isProtected(packageName: String): Boolean =
-        NeverRestrictApps.isNeverRestrict(packageName) || packageName in vpnClientPackages
+    fun decision(packageName: String): Decision = when {
+        NeverRestrictApps.isNeverRestrict(packageName) -> Decision.BLOCK
+        packageName in vpnClientPackages -> Decision.CONFIRM_VPN
+        else -> Decision.ALLOW
+    }
 
-    fun findProtected(packageNames: Collection<String>): List<String> =
-        packageNames
-            .distinct()
-            .filter { pkg -> isProtected(pkg) }
+    fun canAssign(packageName: String, vpnConfirmed: Boolean = false): Boolean =
+        when (decision(packageName)) {
+            Decision.ALLOW -> true
+            Decision.CONFIRM_VPN -> vpnConfirmed
+            Decision.BLOCK -> false
+        }
 }

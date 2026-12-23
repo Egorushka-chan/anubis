@@ -30,4 +30,7 @@ interface ManagedAppDao {
 
     @Query("DELETE FROM managed_apps WHERE packageName = :packageName")
     suspend fun delete(packageName: String)
+
+    @Query("DELETE FROM managed_apps")
+    suspend fun deleteAll()
 }

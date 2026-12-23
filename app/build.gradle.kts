@@ -107,7 +107,7 @@ androidComponents {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20240303")
+    testImplementation("org.robolectric:robolectric:4.14.1")
 
     // Compose BOM
     val composeBom = platform("androidx.compose:compose-bom:2024.05.00")

@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.os.IBinder
 import android.os.Process
 import sgnv.anubis.app.IUserService
+import sgnv.anubis.app.policy.FreezeSafetyPolicy
 import sgnv.anubis.app.util.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -196,13 +197,18 @@ class ShizukuManager(private val packageManager: PackageManager) {
      * either times out or returns success without effect. Binder IPC is preserved by OEMs
      * (required for OS function), so direct Binder calls work where shell does not.
      */
-    suspend fun freezeApp(packageName: String): Result<Unit> =
-        withTimeoutOrNull(BINDER_OP_TIMEOUT_MS) {
+    suspend fun freezeApp(packageName: String): Result<Unit> {
+        // Older versions allowed critical packages into managed_apps.
+        if (FreezeSafetyPolicy.decision(packageName) == FreezeSafetyPolicy.Decision.BLOCK) {
+            return Result.failure(IllegalArgumentException("Заморозка защищённого приложения запрещена"))
+        }
+        return withTimeoutOrNull(BINDER_OP_TIMEOUT_MS) {
             withContext(Dispatchers.IO) {
                 forceStopInternal(packageName)
                 setAppEnabledState(packageName, enabled = false)
             }
         } ?: Result.failure(RuntimeException("freezeApp timed out: $packageName"))
+    }
 
     /**
      * Unfreezes a package by setting `COMPONENT_ENABLED_STATE_ENABLED` via the same

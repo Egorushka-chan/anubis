@@ -14,6 +14,7 @@ import sgnv.anubis.app.data.model.AppGroup
 import sgnv.anubis.app.data.model.InstalledAppInfo
 import sgnv.anubis.app.data.model.ManagedApp
 import sgnv.anubis.app.data.model.NetworkInfo
+import sgnv.anubis.app.policy.FreezeSafetyPolicy
 import sgnv.anubis.app.service.FreezeConfirmation
 import sgnv.anubis.app.service.ShortcutActivity
 import sgnv.anubis.app.service.StealthState
@@ -43,6 +44,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 import org.json.JSONObject
@@ -61,7 +63,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val vpnClientManager = app.vpnClientManager
     private val repository = app.appRepository
     private val orchestrator = app.orchestrator
-    private val backupRepository = BackupRepository(application, repository)
+    private val backupRepository = BackupRepository(AppSettings.prefs(app), app.database)
 
     val stealthState: StateFlow<StealthState> = orchestrator.state
     val lastError: StateFlow<String?> = orchestrator.lastError
@@ -182,6 +184,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val unfreezeKeepGroupsCompleted: SharedFlow<Int> = _unfreezeKeepGroupsCompleted
     private val _toastMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toastMessages: SharedFlow<String> = _toastMessages
+    private val _importReport = MutableStateFlow<String?>(null)
+    val importReport: StateFlow<String?> = _importReport
+    fun dismissImportReport() { _importReport.value = null }
 
     init {
         // VpnClientManager is started in AnubisApp.onCreate — don't re-register here.
@@ -354,19 +359,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun cycleAppGroup(packageName: String) {
-        viewModelScope.launch {
-            repository.cycleGroup(packageName)
-            orchestrator.reconcile()
-            loadInstalledApps()
-            loadGroupedApps()
+    internal data class Assignment(val packages: List<String>, val group: AppGroup?, val showCount: Boolean) {
+        val blocked = packages.filter { FreezeSafetyPolicy.decision(it) == FreezeSafetyPolicy.Decision.BLOCK }
+        val clients = packages.filter { FreezeSafetyPolicy.decision(it) == FreezeSafetyPolicy.Decision.CONFIRM_VPN }
+        val hasSafeApps = packages.size > blocked.size + clients.size
+    }
+
+    private val _pendingAssignment = MutableStateFlow<Assignment?>(null)
+    internal val pendingAssignment: StateFlow<Assignment?> = _pendingAssignment
+
+    fun cycleAppGroup(packageName: String) = requestAssignment(Assignment(listOf(packageName), null, false))
+
+    fun setAppGroup(packageName: String, group: AppGroup) =
+        requestAssignment(Assignment(listOf(packageName), group, false))
+
+    fun setAppsGroup(packages: Collection<String>, group: AppGroup) =
+        requestAssignment(Assignment(packages.distinct(), group, true))
+
+    private fun requestAssignment(request: Assignment) {
+        if (request.blocked.isNotEmpty() || request.clients.isNotEmpty()) {
+            _pendingAssignment.value = request
+        } else {
+            applyAssignment(request, vpnConfirmed = false)
         }
     }
 
-    /** Direct group assignment from the long-press sheet — issue #78. */
-    fun setAppGroup(packageName: String, group: AppGroup) {
+    fun dismissAssignment() { _pendingAssignment.value = null }
+
+    fun confirmAssignment(includeVpn: Boolean) {
+        val request = _pendingAssignment.value ?: return
+        dismissAssignment()
+        applyAssignment(request, includeVpn)
+    }
+
+    private fun applyAssignment(request: Assignment, vpnConfirmed: Boolean) {
         viewModelScope.launch {
-            repository.setAppGroup(packageName, group)
+            val count = request.packages.count { pkg ->
+                if (request.group == null) repository.cycleGroup(pkg, vpnConfirmed)
+                else repository.setAppGroup(pkg, request.group, vpnConfirmed)
+            }
+            if (count == 0) return@launch
+            if (request.showCount) _toastMessages.tryEmit(app.getString(R.string.add_app_sheet_added_count, count))
             orchestrator.reconcile()
             loadInstalledApps()
             loadGroupedApps()
@@ -376,21 +409,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Synchronous lookup against the in-memory installed-apps cache. */
     fun getAppGroup(packageName: String): AppGroup? =
         _installedApps.value.find { it.packageName == packageName }?.group
-
-    /** Directly assign an apps to a specific group (used by the Home-screen inline add picker). */
-    suspend fun setAppsGroup(
-        packageNames: Collection<String>,
-        group: AppGroup
-    ) {
-        for (packageName in packageNames) {
-            repository.setAppGroup(packageName, group)
-        }
-        if (packageNames.isNotEmpty()) {
-            orchestrator.reconcile()
-            loadInstalledApps()
-            loadGroupedApps()
-        }
-    }
 
     fun autoSelectRestricted() {
         viewModelScope.launch {
@@ -529,12 +547,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setBackgroundMonitoring(enabled: Boolean) {
+        AppSettings.prefs(app).edit { putBoolean(AppSettings.KEY_BACKGROUND_MONITORING, enabled) }
+        applyBackgroundMonitoring(enabled)
+    }
+
+    private fun applyBackgroundMonitoring(enabled: Boolean) {
         _backgroundMonitoring.value = enabled
-        val app = getApplication<Application>()
-        AppSettings.prefs(app)
-            .edit {
-                putBoolean(AppSettings.KEY_BACKGROUND_MONITORING, enabled)
-            }
         if (enabled) {
             VpnMonitorService.start(app)
         } else {
@@ -735,7 +753,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importConfig(uri: Uri, mode: ImportMode) {
         viewModelScope.launch {
-            val app = getApplication<Application>()
             val json = try {
                 withContext(Dispatchers.IO) {
                     val input = app.contentResolver.openInputStream(uri)
@@ -748,19 +765,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            backupRepository.import(json, mode)
+            app.groupOpMutex.withLock { backupRepository.import(json, mode) }
                 .onSuccess { result ->
-                    _toastMessages.tryEmit(
-                        "Импортировано: ${result.totalAppsAdded} приложений, ${result.settingsApplied} настроек"
-                    )
-                    result.warnings.forEach { _toastMessages.tryEmit(it) }
+                    val summary = "Импортировано: ${result.totalAppsAdded} приложений, ${result.settingsApplied} настроек"
+                    if (result.warnings.isEmpty()) _toastMessages.tryEmit(summary)
+                    else _importReport.value = summary + "\n\n" + result.warnings.joinToString("\n")
 
-                    // Reload UI state. BG monitoring goes through setBackgroundMonitoring
-                    // (not loadBackgroundMonitoring) because the latter only starts the
-                    // service on true and never stops it on false — which would leave a
-                    // service running after importing a config with monitoring disabled.
+                    // Start or stop the service without writing the imported preferences again.
                     val prefs = AppSettings.prefs(app)
-                    setBackgroundMonitoring(prefs.getBoolean(AppSettings.KEY_BACKGROUND_MONITORING, false))
+                    applyBackgroundMonitoring(prefs.getBoolean(AppSettings.KEY_BACKGROUND_MONITORING, false))
 
                     orchestrator.reconcile()
                     loadInstalledApps()
@@ -769,8 +782,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     loadSelectedClient()
                 }
                 .onFailure { error ->
-                    AppLogger.e(TAG, "importConfig parse failed", error)
-                    _toastMessages.tryEmit("Ошибка импорта: ${error.message ?: "формат не распознан"}")
+                    AppLogger.e(TAG, "importConfig failed", error)
+                    _importReport.value = "Ошибка импорта: ${error.message ?: "формат не распознан"}"
                 }
         }
     }

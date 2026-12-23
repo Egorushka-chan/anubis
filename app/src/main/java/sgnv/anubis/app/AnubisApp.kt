@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.collectLatest
@@ -26,6 +27,8 @@ import sgnv.anubis.app.service.StealthTileService
 import sgnv.anubis.app.shizuku.ShizukuStatus
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import sgnv.anubis.app.data.db.AppDatabase
+import sgnv.anubis.app.data.backup.ImportSettings
+import sgnv.anubis.app.settings.AppSettings
 import sgnv.anubis.app.data.repository.AppRepository
 import sgnv.anubis.app.service.StealthOrchestrator
 import sgnv.anubis.app.shizuku.ShizukuManager
@@ -102,6 +105,12 @@ class AnubisApp : Application() {
         AppLogger.init(this)
         installCrashLoggingHandler()
         AppLogger.i(TAG, APP_START_LOG_MESSAGE)
+
+        // Resolve an interrupted import before any component reads the VPN settings.
+        val prefs = AppSettings.prefs(this)
+        if (prefs.contains(ImportSettings.PENDING)) {
+            runBlocking(Dispatchers.IO) { ImportSettings.recover(prefs, database.managedAppDao()) }
+        }
 
         // Required on Android 9+ to reflect into @hide IPackageManager / IActivityManager
         // methods used by the binder-based freeze path in ShizukuManager.

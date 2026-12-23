@@ -9,6 +9,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
@@ -31,6 +35,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.flow.collectLatest
 import sgnv.anubis.app.ui.screens.AppListScreen
+import sgnv.anubis.app.ui.screens.AssignmentDialog
 import sgnv.anubis.app.ui.screens.HomeScreen
 import sgnv.anubis.app.ui.screens.LogScreen
 import sgnv.anubis.app.ui.screens.RecoveryScreen
@@ -91,6 +96,19 @@ class MainActivity : ComponentActivity() {
                     viewModel.toastMessages.collectLatest { messageText ->
                         Toast.makeText(context, messageText, Toast.LENGTH_SHORT).show()
                     }
+                }
+
+                AssignmentDialog(viewModel)
+                val report by viewModel.importReport.collectAsState()
+                report?.let { message ->
+                    AlertDialog(
+                        onDismissRequest = viewModel::dismissImportReport,
+                        title = { Text("Импорт настроек") },
+                        text = { Text(message, Modifier.verticalScroll(rememberScrollState())) },
+                        confirmButton = {
+                            TextButton(onClick = viewModel::dismissImportReport) { Text("Закрыть") }
+                        }
+                    )
                 }
 
                 BackHandler(enabled = showRecovery || showJournal) {

@@ -28,8 +28,10 @@ class AppRepository(
     suspend fun getAppGroup(packageName: String): AppGroup? =
         dao.get(packageName)?.group
 
-    suspend fun setAppGroup(packageName: String, group: AppGroup) {
+    suspend fun setAppGroup(packageName: String, group: AppGroup, vpnConfirmed: Boolean = false): Boolean {
+        if (!FreezeSafetyPolicy.canAssign(packageName, vpnConfirmed)) return false
         dao.insert(ManagedApp(packageName, group))
+        return true
     }
 
     suspend fun removeApp(packageName: String) {
@@ -37,16 +39,12 @@ class AppRepository(
     }
 
     /** Cycle through groups: none → LOCAL → LOCAL_AUTO_UNFREEZE → VPN_ONLY → VPN_AUTO_UNFREEZE → LAUNCH_VPN → none */
-    suspend fun cycleGroup(packageName: String) {
-        val current = dao.get(packageName)
-        when (current?.group) {
-            null -> dao.insert(ManagedApp(packageName, AppGroup.LOCAL))
-            AppGroup.LOCAL -> dao.insert(ManagedApp(packageName, AppGroup.LOCAL_AUTO_UNFREEZE))
-            AppGroup.LOCAL_AUTO_UNFREEZE -> dao.insert(ManagedApp(packageName, AppGroup.VPN_ONLY))
-            AppGroup.VPN_ONLY -> dao.insert(ManagedApp(packageName, AppGroup.VPN_AUTO_UNFREEZE))
-            AppGroup.VPN_AUTO_UNFREEZE -> dao.insert(ManagedApp(packageName, AppGroup.LAUNCH_VPN))
-            AppGroup.LAUNCH_VPN -> dao.delete(packageName)
-        }
+    suspend fun cycleGroup(packageName: String, vpnConfirmed: Boolean = false): Boolean {
+        val current = getAppGroup(packageName)
+        val next = AppGroup.entries.getOrNull((current?.ordinal ?: -1) + 1)
+        if (next != null) return setAppGroup(packageName, next, vpnConfirmed)
+        removeApp(packageName)
+        return true
     }
 
     suspend fun autoSelectRestricted(): Int =
@@ -94,7 +92,7 @@ internal suspend fun addRestrictedApps(
 ): Int {
     val candidates = installed
         .filter { DefaultRestrictedApps.isKnownRestricted(it) }
-        .filterNot { FreezeSafetyPolicy.isProtected(it) }
+        .filter { FreezeSafetyPolicy.canAssign(it) }
         .map { ManagedApp(it, AppGroup.LOCAL) }
     // Room returns -1 for each conflict, including assignments made during the scan.
     return insertNew(candidates).count { it != -1L }
