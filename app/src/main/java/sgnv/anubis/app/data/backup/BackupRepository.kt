@@ -50,7 +50,7 @@ class BackupRepository(
     }
 
     suspend fun import(json: String, mode: ImportMode): Result<ImportResult> {
-        val parseResult = AppConfigBackupSerializer.parse(json)
+        val parseResult = AppConfigBackupSerializer.parse(json, mode)
         val (backup, parseWarnings) = when (parseResult) {
             is ParseResult.Success -> parseResult.backup to parseResult.warnings
             is ParseResult.Failure -> return Result.failure(IllegalArgumentException(parseResult.message))

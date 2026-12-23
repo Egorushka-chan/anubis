@@ -18,8 +18,8 @@ import sgnv.anubis.app.shizuku.shizukuUnavailableMessageRes
  * widgets like AppFolderWidget, Tasker, etc.).
  *
  * Two entry paths:
- *  - Pinned shortcut: internal [android.content.Intent] with `package` / `group`
- *    extras, created by [sgnv.anubis.app.ui.MainViewModel.createShortcut].
+ *  - Pinned shortcut: use only the package name. A legacy group extra can be
+ *    stale. After removal from all groups, launch like a normal launcher icon.
  *  - URL: external `anubis://ru.ozon.app.android` — packageName comes from the
  *    URI host, group is always looked up via the repository. Unmanaged packages
  *    are rejected (finish without action) so arbitrary apps cannot unfreeze each
@@ -38,89 +38,82 @@ class ShortcutActivity : ComponentActivity() {
 
         val app = applicationContext as AnubisApp
         val shizukuManager = app.shizukuManager
-        val vpnClientManager = app.vpnClientManager
-        val repository = app.appRepository
-        val orchestrator = app.orchestrator
-
-        // Shortcut launches must use the same selected VPN client as the main app UI.
-        val client = AppSettings.loadSelectedVpnClient(this)
 
         lifecycleScope.launch {
-            val unavailableRes = shizukuUnavailableMessageRes(shizukuManager.awaitInitialStatus())
-            if (unavailableRes != null) {
-                Toast.makeText(this@ShortcutActivity, getString(unavailableRes), Toast.LENGTH_SHORT).show()
-                finish()
-                return@launch
-            }
-            shizukuManager.awaitUserService()
-
-            // MATCH_DISABLED_COMPONENTS so we still recognize apps frozen by Anubis itself.
-            val isInstalled = try {
-                packageManager.getApplicationInfo(packageName, PackageManager.MATCH_DISABLED_COMPONENTS)
-                true
-            } catch (e: PackageManager.NameNotFoundException) {
-                false
-            }
-            if (!isInstalled) {
-                Toast.makeText(
-                    this@ShortcutActivity,
-                    getString(R.string.shortcut_app_not_installed, packageName),
-                    Toast.LENGTH_SHORT
-                ).show()
-                finish()
-                return@launch
-            }
-
-            // Resolve group. Repository is authoritative; extras are a legacy fallback
-            // for pinned shortcuts created before this change. URL-launch never falls
-            // back to extras — if the package isn't managed, surface a toast so the
-            // user knows why nothing happened (Tasker / launcher widgets had silent
-            // no-ops before).
-            val managedGroup = repository.getAppGroup(packageName)
-            val group = when {
-                managedGroup != null -> managedGroup
-                isUrlLaunch -> {
-                    Toast.makeText(
-                        this@ShortcutActivity,
-                        getString(R.string.shortcut_app_not_managed, packageName),
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    finish()
-                    return@launch
-                }
-                else -> intent.getStringExtra(EXTRA_GROUP)
-                    ?.let { runCatching { AppGroup.valueOf(it) }.getOrNull() }
-                    ?: AppGroup.LAUNCH_VPN
-            }
-
-            when (group) {
-                AppGroup.LOCAL, AppGroup.LOCAL_AUTO_UNFREEZE -> {
-                    vpnClientManager.refreshVpnState()
-                    vpnClientManager.detectActiveVpnClient()
-                    val detectedPkg = vpnClientManager.activeVpnPackage.value
-                    val detected = vpnClientManager.activeVpnClient.value
-                    val stopClient = if (detected != null) {
-                        AppSettings.loadSelectedVpnClient(this@ShortcutActivity, detected.packageName)
-                    } else detectedPkg?.let {
-                        AppSettings.loadSelectedVpnClient(this@ShortcutActivity, it)
-                    } ?: client
-                    orchestrator.launchLocal(packageName, stopClient, detectedPkg)
-                }
-                AppGroup.VPN_ONLY, AppGroup.VPN_AUTO_UNFREEZE, AppGroup.LAUNCH_VPN -> {
-                    orchestrator.launchWithVpn(packageName, client, freezeConfirmation())
-                }
-            }
-
-            orchestrator.lastError.value?.let {
-                Toast.makeText(this@ShortcutActivity, it, Toast.LENGTH_LONG).show()
+            val message = launchShortcut(
+                isUrlLaunch = isUrlLaunch,
+                enabled = {
+                    try {
+                        packageManager.getApplicationInfo(packageName, PackageManager.MATCH_DISABLED_COMPONENTS).enabled
+                    } catch (e: PackageManager.NameNotFoundException) {
+                        null
+                    }
+                },
+                currentGroup = { app.appRepository.getAppGroup(packageName) },
+                awaitShizuku = {
+                    val error = shizukuUnavailableMessageRes(shizukuManager.awaitInitialStatus())
+                    if (error == null) shizukuManager.awaitUserService()
+                    error
+                },
+                launchDirect = { app.vpnClientManager.launchApp(packageName) },
+                launchManaged = { group -> launchManaged(app, packageName, group) },
+            )
+            if (message != null) {
+                Toast.makeText(this@ShortcutActivity, getString(message, packageName), Toast.LENGTH_SHORT).show()
             }
             finish()
+        }
+    }
+
+    private suspend fun launchManaged(app: AnubisApp, packageName: String, group: AppGroup) {
+        val manager = app.vpnClientManager
+        val client = AppSettings.loadSelectedVpnClient(this)
+        when (group) {
+            AppGroup.LOCAL, AppGroup.LOCAL_AUTO_UNFREEZE -> {
+                manager.refreshVpnState()
+                manager.detectActiveVpnClient()
+                val detectedPkg = manager.activeVpnPackage.value
+                val owner = manager.activeVpnClient.value?.packageName ?: detectedPkg
+                val stopClient = owner?.let { AppSettings.loadSelectedVpnClient(this, it) } ?: client
+                app.orchestrator.launchLocal(packageName, stopClient, detectedPkg)
+            }
+            AppGroup.VPN_ONLY, AppGroup.VPN_AUTO_UNFREEZE, AppGroup.LAUNCH_VPN -> {
+                app.orchestrator.launchWithVpn(packageName, client, freezeConfirmation())
+            }
+        }
+        app.orchestrator.lastError.value?.let {
+            Toast.makeText(this, it, Toast.LENGTH_LONG).show()
         }
     }
 
     companion object {
         const val URL_SCHEME = "anubis"
         const val EXTRA_PACKAGE = "package"
-        const val EXTRA_GROUP = "group"
     }
+}
+
+/** Returns the toast for a direct launch or a rejection. Managed launches report their own errors. */
+internal suspend fun launchShortcut(
+    isUrlLaunch: Boolean,
+    enabled: () -> Boolean?,
+    currentGroup: suspend () -> AppGroup?,
+    awaitShizuku: suspend () -> Int?,
+    launchDirect: suspend () -> Boolean,
+    launchManaged: suspend (AppGroup) -> Unit,
+): Int? {
+    var isEnabled = enabled() ?: return R.string.shortcut_app_not_installed
+    if (currentGroup() != null) {
+        val error = awaitShizuku()
+        // The user may have changed or removed the assignment during the wait.
+        val group = currentGroup()
+        isEnabled = enabled() ?: return R.string.shortcut_app_not_installed
+        if (group != null) {
+            if (error != null) return error
+            launchManaged(group)
+            return null
+        }
+    }
+    if (isUrlLaunch) return R.string.shortcut_app_not_managed
+    if (!isEnabled) return R.string.shortcut_app_disabled
+    return if (launchDirect()) R.string.shortcut_rules_inactive else R.string.shortcut_launch_failed
 }

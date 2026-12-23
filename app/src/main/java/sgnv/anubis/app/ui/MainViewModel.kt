@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import sgnv.anubis.app.AnubisApp
 import sgnv.anubis.app.BuildConfig
+import sgnv.anubis.app.R
 import sgnv.anubis.app.data.backup.BackupRepository
 import sgnv.anubis.app.data.backup.ImportMode
 import sgnv.anubis.app.data.model.AppGroup
@@ -14,6 +15,7 @@ import sgnv.anubis.app.data.model.InstalledAppInfo
 import sgnv.anubis.app.data.model.ManagedApp
 import sgnv.anubis.app.data.model.NetworkInfo
 import sgnv.anubis.app.service.FreezeConfirmation
+import sgnv.anubis.app.service.ShortcutActivity
 import sgnv.anubis.app.service.StealthState
 import sgnv.anubis.app.service.StealthVpnService
 import sgnv.anubis.app.service.VpnMonitorService
@@ -322,7 +324,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             if (!sm.isRequestPinShortcutSupported) return@launch
 
-            val group = repository.getAppGroup(packageName)
+            if (repository.getAppGroup(packageName) == null) {
+                _toastMessages.tryEmit(app.getString(R.string.shortcut_app_not_managed, packageName))
+                return@launch
+            }
             val label = try {
                 pm.getApplicationInfo(packageName, 0).loadLabel(pm).toString()
             } catch (e: Exception) { packageName }
@@ -333,10 +338,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 Icon.createWithResource(app, android.R.drawable.sym_def_app_icon)
             }
 
-            val intent = Intent(app, sgnv.anubis.app.service.ShortcutActivity::class.java).apply {
+            val intent = Intent(app, ShortcutActivity::class.java).apply {
                 action = Intent.ACTION_VIEW
-                putExtra("package", packageName)
-                putExtra("group", group?.name ?: AppGroup.LAUNCH_VPN.name)
+                putExtra(ShortcutActivity.EXTRA_PACKAGE, packageName)
             }
 
             val shortcutInfo = ShortcutInfo.Builder(app, "stealth_$packageName")
@@ -390,7 +394,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun autoSelectRestricted() {
         viewModelScope.launch {
-            repository.autoSelectRestricted()
+            if (repository.autoSelectRestricted() > 0) orchestrator.reconcile()
             loadInstalledApps()
             loadGroupedApps()
         }

@@ -69,7 +69,7 @@ object AppConfigBackupSerializer {
         return root.toString(2)
     }
 
-    fun parse(json: String): ParseResult {
+    fun parse(json: String, mode: ImportMode): ParseResult {
         val warnings = mutableListOf<String>()
         val root = try {
             JSONObject(json)
@@ -94,7 +94,12 @@ object AppConfigBackupSerializer {
         )
 
         val groups = mutableMapOf<AppGroup, List<String>>()
-        val groupsObj = root.optJSONObject(KEY_GROUPS) ?: JSONObject()
+        val groupsObj = root.optJSONObject(KEY_GROUPS) ?: when (mode) {
+            ImportMode.REPLACE -> return ParseResult.Failure(
+                "Для замены групп нужен объект groups. Текущие группы сохранены."
+            )
+            ImportMode.MERGE -> JSONObject()
+        }
         val keys = groupsObj.keys()
         while (keys.hasNext()) {
             val key = keys.next()

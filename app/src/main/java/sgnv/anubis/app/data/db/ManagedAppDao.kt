@@ -25,8 +25,8 @@ interface ManagedAppDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(app: ManagedApp)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertAll(apps: List<ManagedApp>)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertNew(apps: List<ManagedApp>): List<Long>
 
     @Query("DELETE FROM managed_apps WHERE packageName = :packageName")
     suspend fun delete(packageName: String)

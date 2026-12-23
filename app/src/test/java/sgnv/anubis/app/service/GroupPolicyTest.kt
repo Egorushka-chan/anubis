@@ -4,6 +4,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import sgnv.anubis.app.data.backup.AppConfigBackupSerializer
+import sgnv.anubis.app.data.backup.ImportMode
 import sgnv.anubis.app.data.backup.ParseResult
 import sgnv.anubis.app.data.model.AppGroup
 import sgnv.anubis.app.data.model.AppGroup.*
@@ -92,12 +93,15 @@ class GroupPolicyTest {
 
     @Test fun oldBackupAndFiveGroupRoundTrip() {
         val old = AppConfigBackupSerializer.parse(
-            """{"version":1,"groups":{"LOCAL":["a"],"VPN_ONLY":["b"],"LOCAL_AUTO_UNFREEZE":["c"],"LAUNCH_VPN":["d"]}}"""
+            """{"version":1,"groups":{"LOCAL":["a"],"VPN_ONLY":["b"],"LOCAL_AUTO_UNFREEZE":["c"],"LAUNCH_VPN":["d"]}}""",
+            ImportMode.REPLACE
         ) as ParseResult.Success
         assertTrue(old.warnings.isEmpty())
         assertEquals(listOf("b"), old.backup.groups[VPN_ONLY])
         val updated = old.backup.copy(groups = old.backup.groups + (VPN_AUTO_UNFREEZE to listOf("e")))
-        val parsed = AppConfigBackupSerializer.parse(AppConfigBackupSerializer.toJson(updated)) as ParseResult.Success
+        val parsed = AppConfigBackupSerializer.parse(
+            AppConfigBackupSerializer.toJson(updated), ImportMode.REPLACE
+        ) as ParseResult.Success
         assertEquals(updated, parsed.backup)
         assertTrue(parsed.warnings.isEmpty())
     }

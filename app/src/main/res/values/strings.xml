@@ -28,7 +28,7 @@
     <string name="add_app_sheet_bullet_package">• %1$s</string>
 
     <string name="app_list_auto_select">Авто-выбор</string>
-    <string name="app_list_auto_warning_text">Anubis заморозит известные российские приложения через системный pm disable. Большинство лаунчеров уберут их иконки с рабочего стола — это не удаление, приложения и данные сохранятся. Но после разморозки ярлыки не вернутся на прежние позиции — придётся расставить руками.\n\nЕсли что-то пойдёт не так — в настройках есть раздел «Восстановление» с массовой разморозкой.</string>
+    <string name="app_list_auto_warning_text">Anubis добавит известные российские приложения без группы в «Без VPN». Существующие назначения сохранятся. Если VPN уже включён и защита активна, новые приложения сразу заморозятся.\n\nПри заморозке большинство лаунчеров уберут иконки с рабочего стола. Приложения и данные сохранятся, но после разморозки ярлыки придётся расставить заново.\n\nМассовая разморозка доступна в разделе «Восстановление» в настройках.</string>
     <string name="app_list_auto_warning_title">Перед заморозкой</string>
     <string name="app_list_cd_close_search">Закрыть поиск</string>
     <string name="app_list_empty">Список пуст. Потяните вниз, чтобы обновить.</string>
@@ -99,6 +99,9 @@
 
     <string name="shortcut_app_not_installed">Anubis: приложение %1$s не установлено</string>
     <string name="shortcut_app_not_managed">Anubis: приложение %1$s не добавлено в группы</string>
+    <string name="shortcut_rules_inactive">Приложение вне групп. Правила Anubis больше не действуют</string>
+    <string name="shortcut_app_disabled">Приложение отключено. Сначала включите его в настройках Android</string>
+    <string name="shortcut_launch_failed">Не удалось запустить приложение</string>
 
     <string name="shizuku_toast_not_installed">Функция недоступна: Shizuku не установлен</string>
     <string name="shizuku_toast_not_running">Функция недоступна: Shizuku не запущен</string>

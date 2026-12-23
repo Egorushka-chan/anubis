@@ -49,15 +49,8 @@ class AppRepository(
         }
     }
 
-    suspend fun autoSelectRestricted(): Int {
-        val installed = getInstalledPackageNames()
-        val toSelect = installed
-            .filter { DefaultRestrictedApps.isKnownRestricted(it) }
-            .filter { !FreezeSafetyPolicy.isProtected(it) }
-            .map { ManagedApp(it, AppGroup.LOCAL) }
-        dao.insertAll(toSelect)
-        return toSelect.size
-    }
+    suspend fun autoSelectRestricted(): Int =
+        addRestrictedApps(getInstalledPackageNames(), dao::insertNew)
 
     suspend fun getInstalledApps(): List<InstalledAppInfo> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
@@ -93,4 +86,16 @@ class AppRepository(
             .map { it.packageName }
             .toSet()
     }
+}
+
+internal suspend fun addRestrictedApps(
+    installed: Set<String>,
+    insertNew: suspend (List<ManagedApp>) -> List<Long>,
+): Int {
+    val candidates = installed
+        .filter { DefaultRestrictedApps.isKnownRestricted(it) }
+        .filterNot { FreezeSafetyPolicy.isProtected(it) }
+        .map { ManagedApp(it, AppGroup.LOCAL) }
+    // Room returns -1 for each conflict, including assignments made during the scan.
+    return insertNew(candidates).count { it != -1L }
 }
