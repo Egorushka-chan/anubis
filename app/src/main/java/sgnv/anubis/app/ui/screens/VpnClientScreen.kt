@@ -215,6 +215,15 @@ fun VpnClientScreen(
                                 },
                                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                             )
+                            if (isThisSelected && client == VpnClientType.KARING) {
+                                Text(
+                                    "Для автоматизации нужен Karing 1.2.20.2306 или новее. " +
+                                        "Если включён список разрешённых отправителей, добавьте ${sgnv.anubis.app.BuildConfig.APPLICATION_ID}. " +
+                                        "При первом подключении подтвердите запрос Android в Karing.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                )
+                            }
                             if (isThisSelected && client == VpnClientType.TUNGUSKA) {
                                 TunguskaTokenPanel(
                                     token = selectedClient.automationToken.orEmpty(),

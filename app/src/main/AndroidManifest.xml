@@ -114,8 +114,11 @@
                 android:resource="@xml/widget_stealth_info" />
         </receiver>
 
-        <service
-            android:name=".service.StealthWidgetService"
+        <activity
+            android:name=".service.ProtectionActionActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
             android:exported="false" />
 
         <receiver

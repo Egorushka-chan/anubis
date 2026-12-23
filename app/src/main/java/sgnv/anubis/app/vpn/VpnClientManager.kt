@@ -1,6 +1,9 @@
 package sgnv.anubis.app.vpn
 
+import android.app.BroadcastOptions
+import android.os.Build
 import android.content.Context
+import sgnv.anubis.app.service.StealthVpnService
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
@@ -9,13 +12,16 @@ import android.net.NetworkRequest
 import android.util.Log
 import sgnv.anubis.app.shizuku.ShizukuManager
 import sgnv.anubis.app.util.AppLogger
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+
+/** null snapshot means unknown. A known snapshot without a handle means VPN is off. */
+data class VpnSnapshot(val handle: Long?) {
+    val active get() = handle != null
+}
 
 class VpnClientManager(
     private val context: Context,
@@ -32,6 +38,10 @@ class VpnClientManager(
     private val _activeVpnPackage = MutableStateFlow<String?>(null)
     val activeVpnPackage: StateFlow<String?> = _activeVpnPackage
 
+    private val _snapshot = MutableStateFlow<VpnSnapshot?>(null)
+    val snapshot: StateFlow<VpnSnapshot?> = _snapshot
+
+    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     fun getInstalledClients(): List<VpnClientType> {
@@ -47,12 +57,36 @@ class VpnClientManager(
         }
     }
 
+    private fun sendKaring(action: String): Boolean {
+        val pkg = VpnClientType.KARING.packageName
+        val intent = Intent("$pkg.action.$action").setPackage(pkg)
+        return try {
+            if (context.packageManager.queryBroadcastReceivers(intent, 0).none {
+                    it.activityInfo.exported && it.activityInfo.enabled
+                }) return false
+            // Android 14+: let Karing validate our package against its own allowlist.
+            if (Build.VERSION.SDK_INT >= 34) {
+                val options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true)
+                context.sendBroadcast(intent, null, options.toBundle())
+            } else {
+                context.sendBroadcast(intent)
+            }
+            true
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "Karing $action failed", e)
+            false
+        }
+    }
+
     /**
      * Start VPN via Shizuku shell command.
      * For TOGGLE: sends toggle only if VPN is currently off.
      * For MANUAL: just opens the app.
      */
     suspend fun startVPN(client: SelectedVpnClient): String? {
+        if (client.knownType == VpnClientType.KARING) {
+            return if (sendKaring("CONNECT")) null else "Автоматизация Karing недоступна"
+        }
         val knownType = client.knownType
         if (knownType != null) {
             val control = VpnClientControls.getControlForClient(client)
@@ -106,6 +140,10 @@ class VpnClientManager(
     }
 
     suspend fun stopVPN(client: SelectedVpnClient) {
+        if (client.knownType == VpnClientType.KARING) {
+            sendKaring("DISCONNECT")
+            return
+        }
         val knownType = client.knownType
         if (knownType != null) {
             val control = VpnClientControls.getControlForClient(client)
@@ -130,7 +168,7 @@ class VpnClientManager(
         // For custom clients: caller handles via force-stop
     }
 
-    suspend fun launchApp(packageName: String) {
+    suspend fun launchApp(packageName: String, allowed: () -> Boolean = { true }): Boolean {
         // After unfreezeApp the binder call returns immediately, but PackageManager's
         // launcher-intent cache lags briefly — getLaunchIntentForPackage returns null
         // for ~100–300 ms while PM rebuilds. Without polling, the first tap on a
@@ -145,67 +183,88 @@ class VpnClientManager(
             }
             intent
         }
-        if (launchIntent != null) {
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        if (launchIntent == null || !allowed()) return false
+        return try {
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(launchIntent)
+            true
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "Failed to launch $packageName", e)
+            false
         }
     }
 
+    @Synchronized
     fun startMonitoringVpn() {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        _vpnActive.value = isVpnCurrentlyActive(cm)
-
+        if (networkCallback != null) return
         val request = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
             .build()
-
-        networkCallback = object : ConnectivityManager.NetworkCallback() {
+        val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                // No dummy-gate here: orchestrator's stop sequence reads vpnActive to decide
-                // fallback steps. If we hide our dummy, waitForVpnOff exits early and
-                // launchLocal unfreezes with the external VPN still up (issue #63).
-                _vpnActive.value = true
                 AppLogger.i(TAG, "VPN network available: id=${network.hashCode()}")
-                CoroutineScope(Dispatchers.IO).launch { detectActiveVpnClient() }
+                refreshVpnState()
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                refreshVpnState()
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, links: android.net.LinkProperties) {
+                refreshVpnState()
             }
 
             override fun onLost(network: Network) {
-                // Exclude the just-lost network: at the moment onLost is dispatched,
-                // the system may not have removed it from allNetworks yet, so without
-                // this the check sees the dying network and _vpnActive stays true.
-                val stillActive = isVpnCurrentlyActive(cm, exclude = network)
-                _vpnActive.value = stillActive
-                AppLogger.i(TAG, "VPN network lost: id=${network.hashCode()}, stillActive=$stillActive")
-                if (!stillActive) {
-                    _activeVpnClient.value = null
-                    _activeVpnPackage.value = null
-                }
+                AppLogger.i(TAG, "VPN network lost: id=${network.hashCode()}")
+                refreshVpnState(network)
             }
         }
-
         try {
-            cm.registerNetworkCallback(request, networkCallback!!)
+            connectivity.registerNetworkCallback(request, callback)
+            networkCallback = callback
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to register VPN network callback", e)
+            // Leave it unset so the service can retry without restarting the process.
+            AppLogger.e(TAG, "registerNetworkCallback failed", e)
         }
+        refreshVpnState()
     }
 
-    fun stopMonitoringVpn() {
-        networkCallback?.let {
-            try {
-                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-                cm.unregisterNetworkCallback(it)
-            } catch (e: Exception) {
-                AppLogger.e(TAG, "unregisterNetworkCallback failed in stopMonitoringVpn", e)
+    @Synchronized
+    fun refreshVpnState(exclude: Network? = null): VpnSnapshot? {
+        val next = readVpn(exclude)
+        if (next != _snapshot.value) {
+            _activeVpnClient.value = null
+            _activeVpnPackage.value = null
+            _snapshot.value = next
+        }
+        if (next != null) _vpnActive.value = next.active
+        return next
+    }
+
+    // Do not infer "off" on a failed query. During takeover there may be BOTH
+    // VPNs in the list. Exclude only our temporary interface, never the real VPN.
+    private fun readVpn(exclude: Network?): VpnSnapshot? {
+        return try {
+            for (network in connectivity.allNetworks) {
+                if (network == exclude) continue
+                val caps = connectivity.getNetworkCapabilities(network) ?: continue
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                if (Build.VERSION.SDK_INT >= 30 && caps.ownerUid == android.os.Process.myUid()) continue
+                val links = connectivity.getLinkProperties(network) ?: return null
+                if (StealthVpnService.dummyVpnInFlight && links.linkAddresses.any {
+                        it.prefixLength == 32 && it.address.hostAddress == StealthVpnService.DUMMY_VPN_ADDRESS
+                    }) continue
+                return VpnSnapshot(network.networkHandle)
             }
-            networkCallback = null
+            VpnSnapshot(null)
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "VPN state unavailable", e)
+            null
         }
-    }
-
-    fun refreshVpnState() {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        _vpnActive.value = isVpnCurrentlyActive(cm)
     }
 
     /**
@@ -219,7 +278,10 @@ class VpnClientManager(
             return null
         }
 
-        val pkg = getVpnOwnerPackage()
+        val network = snapshot.value ?: return null
+        val handle = network.handle ?: return null
+        val pkg = getVpnOwnerPackage(handle)
+        if (snapshot.value != network) return null
         _activeVpnPackage.value = pkg
         val client = if (pkg != null) VpnClientType.fromPackageName(pkg) else null
         _activeVpnClient.value = client
@@ -231,9 +293,17 @@ class VpnClientManager(
      * 1. Shell: dumpsys connectivity — grep "Transports: VPN" and extract OwnerUid
      * 2. Shell: check which known client has a foreground service
      */
-    private suspend fun getVpnOwnerPackage(): String? {
+    private suspend fun getVpnOwnerPackage(handle: Long): String? {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val uid = runCatching {
+                connectivity.getNetworkCapabilities(Network.fromNetworkHandle(handle))?.ownerUid
+            }.getOrNull()
+            if (uid != null && uid > 0 && uid != android.os.Process.myUid()) {
+                context.packageManager.getPackagesForUid(uid)?.singleOrNull()?.let { return it }
+            }
+        }
         // Strategy 1: dumpsys connectivity — authoritative, works for ANY app
-        val dumpsysResult = getVpnOwnerByDumpsys()
+        val dumpsysResult = getVpnOwnerByDumpsys(handle)
         if (dumpsysResult != null) return dumpsysResult
 
         // Strategy 2: check foreground services of known clients
@@ -243,32 +313,30 @@ class VpnClientManager(
         return null
     }
 
-    private suspend fun getVpnOwnerByDumpsys(): String? {
+    private suspend fun getVpnOwnerByDumpsys(handle: Long): String? {
         // Exclude our own dummy VPN (StealthVpnService) from OwnerUid candidates —
         // otherwise after disable() dumpsys can still list our dummy first and we'd
         // report ourselves as the active external VPN client.
         val myUid = android.os.Process.myUid()
 
-        // Extract OwnerUid directly from the VPN network section.
-        // On A11 the VPN entry has "type: VPN[" in its NetworkAgentInfo.
-        // We grep for that (NOT "NOT_VPN"), then find OwnerUid nearby.
+        // Modern Android can list WIFI|VPN or CELLULAR|VPN. Match the handle
+        // of this exact network rather than the next UID after a VPN request.
         val uidStr = shizukuManager.runCommandWithOutput(
             "sh", "-c",
-            "dumpsys connectivity 2>/dev/null | grep -A 30 'type: VPN\\[' | grep -oE 'OwnerUid: [0-9]+' | grep -v 'OwnerUid: $myUid' | head -1 | grep -oE '[0-9]+'"
+            "dumpsys connectivity 2>/dev/null | grep -F 'handle{$handle}' | " +
+                "grep -oE 'OwnerUid: [0-9]+' | head -1 | grep -oE '[0-9]+'"
         )
-
         var uid = uidStr?.trim()?.toIntOrNull()
-
-        // Fallback: try "Transports: VPN" pattern (newer Android format)
-        if (uid == null || uid <= 0) {
-            val uidStr2 = shizukuManager.runCommandWithOutput(
+        if (uid == null && Build.VERSION.SDK_INT <= 30) {
+            // Older NetworkAgentInfo omits the handle.
+            uid = shizukuManager.runCommandWithOutput(
                 "sh", "-c",
-                "dumpsys connectivity 2>/dev/null | grep -A 10 'Transports: VPN' | grep -oE 'OwnerUid: [0-9]+' | grep -v 'OwnerUid: $myUid' | head -1 | grep -oE '[0-9]+'"
-            )
-            uid = uidStr2?.trim()?.toIntOrNull()
+                "dumpsys connectivity 2>/dev/null | grep -E 'type: VPN|Transports: [A-Z_|]*VPN' | " +
+                    "grep -oE 'OwnerUid: [0-9]+' | head -1 | grep -oE '[0-9]+'"
+            )?.trim()?.toIntOrNull()
         }
 
-        if (uid != null && uid > 0) {
+        if (uid != null && uid > 0 && uid != myUid) {
             val pkgOutput = shizukuManager.runCommandWithOutput(
                 "sh", "-c",
                 "pm list packages --uid $uid 2>/dev/null | head -1"
@@ -293,25 +361,6 @@ class VpnClientManager(
             }
         }
         return null
-    }
-
-    private fun isVpnCurrentlyActive(cm: ConnectivityManager, exclude: Network? = null): Boolean {
-        // Don't gate on dummyVpnInFlight here: orchestrator.waitForVpnOff() relies on this
-        // to see the real picture. If we pretend no VPN is active while our dummy + the
-        // external VPN are both in the list, waitForVpnOff returns true instantly,
-        // Step 3 force-stop is skipped, and launchLocal proceeds with the external VPN
-        // still running (regression in v0.1.4, issue #63). The dummy-vs-external
-        // distinction is only needed in VpnMonitorService — see the guard there.
-        // `exclude` is used by onLost to skip the network being lost (see callsite).
-        return try {
-            cm.allNetworks.any { network ->
-                if (network == exclude) return@any false
-                cm.getNetworkCapabilities(network)
-                    ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-            }
-        } catch (e: Exception) {
-            false
-        }
     }
 
     companion object {

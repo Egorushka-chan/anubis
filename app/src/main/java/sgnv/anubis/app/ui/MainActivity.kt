@@ -1,6 +1,7 @@
 package sgnv.anubis.app.ui
 
 import android.os.Bundle
+import sgnv.anubis.app.service.freezeConfirmation
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -42,13 +43,17 @@ class MainActivity : ComponentActivity() {
 
     private var viewModelRef: MainViewModel? = null
 
+    private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        viewModelRef?.refreshAlerts()
+    }
+
     /** Handles VPN permission dialog result */
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
             // VPN permission granted — now proceed with stealth toggle
-            viewModelRef?.toggleStealth()
+            viewModelRef?.toggleStealth(freezeConfirmation())
         }
     }
 
@@ -71,6 +76,15 @@ class MainActivity : ComponentActivity() {
                     selectedTab = tab
                     dismissRecovery()
                     dismissJournal()
+                }
+
+                val monitoring by viewModel.backgroundMonitoring.collectAsState()
+                LaunchedEffect(monitoring) {
+                    if (monitoring && android.os.Build.VERSION.SDK_INT >= 33 &&
+                        checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                    }
                 }
 
                 LaunchedEffect(viewModel) {

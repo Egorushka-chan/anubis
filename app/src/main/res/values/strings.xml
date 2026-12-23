@@ -35,8 +35,11 @@
     <string name="app_list_first_add_text">Приложение будет заморожено — после этого его ярлык исчезнет с рабочего стола. Восстановить можно в любой момент через долгое нажатие на Главной → «Разморозить» → «Убрать из группы». Для массовой отмены — раздел «Восстановление» в настройках.</string>
     <string name="app_list_first_add_title">Добавить в группу?</string>
     <string name="app_list_group_badge_none">—</string>
+    <string name="vpn_auto_label">Только VPN + уведомления</string>
+    <string name="vpn_auto_badge">VPN + увед.</string>
+    <string name="vpn_auto_description">При подключении VPN размораживаются автоматически. Без VPN заморожены.</string>
     <string name="app_list_group_badge_vpn_only">VPN</string>
-    <string name="app_list_group_counts">Без VPN: %1$d | Увед.: %2$d | Только VPN: %3$d | С VPN: %4$d</string>
+    <string name="app_list_group_counts">Без VPN: %1$d | Увед.: %2$d | Только VPN: %3$d | VPN + увед.: %4$d | С VPN: %5$d</string>
     <string name="app_list_group_statuses_title">Статусы групп</string>
     <string name="app_list_legend_desc_launch_vpn">Не замораживается. При запуске автоматически включается VPN.</string>
     <string name="app_list_legend_desc_local">При включении VPN — заморожено. Запуск только без VPN.</string>

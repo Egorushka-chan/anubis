@@ -16,6 +16,11 @@ import sgnv.anubis.app.vpn.VpnControlMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import sgnv.anubis.app.shizuku.ShizukuStatus
+import sgnv.anubis.app.vpn.VpnClientType
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -88,7 +93,7 @@ class StealthOrchestrator(
 
     /**
      * Master pause (#145). When true, the orchestrator stops reacting to *external*
-     * VPN-up/down events — `freezeOnly` and `freezeVpnOnly` early-return without
+     * VPN-up/down events — automatic reconciliation returns without
      * touching any group. Explicit user actions (toggle Stealth from Home or tile,
      * shortcut launches, manual freeze/unfreeze) keep working — they're explicit
      * intent and the user is in control. Already-frozen apps stay frozen; user
@@ -128,11 +133,12 @@ class StealthOrchestrator(
         // If VPN is on, we're in stealth mode (spies should be frozen)
         // If VPN is off, stealth is disabled
         val newState = if (vpnActive) StealthState.ENABLED else StealthState.DISABLED
-        if (_state.value != StealthState.ENABLING
-            && _state.value != StealthState.DISABLING
-            && _state.value != StealthState.UNFREEZING
+        val previous = _state.value
+        if (previous != StealthState.ENABLING
+            && previous != StealthState.DISABLING
+            && previous != StealthState.UNFREEZING
         ) {
-            _state.value = newState
+            _state.compareAndSet(previous, newState)
         }
     }
 
@@ -148,293 +154,190 @@ class StealthOrchestrator(
     private val _benchmark = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val benchmark: SharedFlow<String> = _benchmark
 
-    /**
-     * Enable stealth (VPN ON): freeze LOCAL apps, start VPN.
-     * VPN_ONLY stays frozen — they are only unfrozen by explicit launch.
-     */
-    suspend fun enable(client: SelectedVpnClient) = withContext(Dispatchers.Default) {
-        AppLogger.i(TAG, "enable requested, client=${client.packageName}")
-        // Detached-job pattern: enableImpl runs in a process-wide scope, we wait via
-        // job.join() with a hard timeout. Why: the original `withTimeoutOrNull(120s) {
-        // enableImpl(...) }` couldn't fire because enableImpl's chain hits a
-        // `withContext(Dispatchers.IO) { sync_binder_call }` (Shizuku userService.execCommand
-        // for am broadcast / dumpsys), and Kotlin cancellation is cooperative — withContext
-        // can't return until the IO block completes. join() IS truly cancellable, so the
-        // user-facing state recovers at 120 s even if the binder is wedged. The orphan
-        // continues until the binder eventually returns; at most one orphan, and the
-        // groupOpMutex is released long before the hang point (after freezeGroup).
+    private val transition = Mutex()
+    private val app get() = context.applicationContext as AnubisApp
+    private val _problems = MutableStateFlow<List<String>>(emptyList())
+    val problems: StateFlow<List<String>> = _problems
+    @Volatile private var preparing = false
+
+    /** Cancellation must never turn into a successful launch, even if a late callback says ON. */
+    private suspend fun switch(
+        target: StealthState,
+        timeout: Long,
+        operation: suspend () -> Boolean,
+    ): Boolean = withContext(Dispatchers.Default) {
+        if (!transition.tryLock()) return@withContext false
         _lastError.value = null
-        _state.value = StealthState.ENABLING
-        val app = context.applicationContext as AnubisApp
-        val job = app.scope.launch { enableImpl(client) }
+        _state.value = target
+        val job = app.scope.async { operation() }
         currentJob = job
         _cancellable.value = true
-        // MANUAL mode now waits for the user to connect the VPN themselves, so the
-        // overall ceiling has to absorb that wait — otherwise the 45 s cap would clip
-        // MANUAL_VPN_WAIT_MS at ~half its budget.
-        val ceilingMs = if (client.controlMode == VpnControlMode.MANUAL) {
-            MANUAL_TOTAL_OP_TIMEOUT_MS
-        } else {
-            TOTAL_OP_TIMEOUT_MS
-        }
         try {
-            val finished = withTimeoutOrNull(ceilingMs) {
-                job.join(); true
-            } ?: false
-            if (!finished) {
-                job.cancel()  // best-effort; sync binder won't actually interrupt
-            }
-            // Cancellation can come from two sources: our own timeout above, or
-            // cancelOngoing() invoked by the UI cancel button. Both leave the same
-            // mid-enable side effects to undo: LOCAL_AUTO_UNFREEZE was eagerly
-            // frozen by enableImpl before the VPN was confirmed up, and the idle-
-            // frozen client was unfrozen earlier. applyManagedStateForVpn(false) is
-            // the canonical "DISABLED state" application (re-freezes the client,
-            // unfreezes LOCAL_AUTO_UNFREEZE) — running it here gets the system back
-            // into a coherent shape. fail() inside enableImpl already covers the
-            // non-cancelled timeout/failure paths.
-            if (job.isCancelled) {
-                _progressText.value = null
-                _lastError.value = if (!finished) {
-                    "Операция превысила таймаут (${ceilingMs / 1000} с). Попробуйте снова."
-                } else {
-                    "Операция отменена."
-                }
-                applyManagedStateForVpn(active = false)
-            }
+            val result = withTimeoutOrNull(timeout) { job.await() }
+            if (result == null) errorMessage("Время ожидания истекло. Проверьте состояние VPN.")
+            result == true
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            errorMessage("Операция отменена.")
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "VPN switch failed", e)
+            errorMessage("Ошибка переключения VPN.")
         } finally {
+            job.cancel()
+            preparing = false
             currentJob = null
             _cancellable.value = false
-            // Safety: never leave _state stuck in a transitional value — align with
-            // actual VPN state so UI can't get stuck on the orange "ENABLING" banner
-            // regardless of cancellation, missed code path or unexpected exception.
-            alignStateWithVpn()
+            _progressText.value = null
+            val active = vpnClientManager.refreshVpnState()?.active ?: vpnClientManager.vpnActive.value
+            _state.value = if (active) StealthState.ENABLED else StealthState.DISABLED
+            transition.unlock()
+            // An interrupted binder call may complete later. Recheck after it releases the mutex.
+            if (job.isCancelled) app.scope.launch { reconcile(explicit = true) }
         }
     }
 
-    private suspend fun enableImpl(client: SelectedVpnClient) {
-        if (!checkShizuku()) return
+    private fun errorMessage(message: String): Boolean {
+        _lastError.value = message
+        return false
+    }
 
+    private fun ready(): Boolean {
+        shizukuManager.refreshStatus()
+        return shizukuManager.status.value == ShizukuStatus.READY
+    }
+
+    private fun checkShizuku(): Boolean =
+        ready() || errorMessage("Нет доступа к Shizuku. Проверьте запуск и разрешение.")
+
+    suspend fun enable(client: SelectedVpnClient, confirm: FreezeConfirmation): Boolean {
+        val manual = client.controlMode == VpnControlMode.MANUAL || client.knownType == VpnClientType.KARING
+        return switch(StealthState.ENABLING, if (manual) MANUAL_TOTAL_OP_TIMEOUT_MS else TOTAL_OP_TIMEOUT_MS) {
+            if (!checkShizuku()) return@switch false
+            preparing = true
+            val connected = connect(client, confirm)
+            currentCoroutineContext().ensureActive()
+            preparing = false
+            // On failure restore only what the actual network permits.
+            reconcile(explicit = true)
+            connected && vpnClientManager.refreshVpnState()?.active == true && checkShizuku()
+        }
+    }
+
+    private suspend fun connect(client: SelectedVpnClient, confirm: FreezeConfirmation): Boolean {
+        if (vpnClientManager.refreshVpnState()?.active == true) return true
         if (shouldFreezeClientInIdle(client.packageName)) {
             val result = shizukuManager.unfreezeApp(client.packageName)
-            logShizukuFailure("enableImpl.unfreezeClient", client.packageName, result)
+            logShizukuFailure("enable.unfreezeClient", client.packageName, result)
         }
-
         if (shizukuManager.isAppFrozen(client.packageName)) {
-            fail("VPN client ${client.displayName} is still frozen.")
-            return
+            return errorMessage("VPN-клиент ${client.displayName} заморожен.")
         }
 
-        _progressText.value = "Замораживаю..."
-        val mutex = (context.applicationContext as AnubisApp).groupOpMutex
-        val benchStart = System.currentTimeMillis()
-        val frozen = mutex.withLock {
-            freezeGroup(AppGroup.LOCAL) + freezeGroup(AppGroup.LOCAL_AUTO_UNFREEZE)
+        _progressText.value = "Замораживаю…"
+        val batch = Batch()
+        app.groupOpMutex.withLock {
+            for (action in GroupPolicy.actions(active = true).filter { it.freeze }) {
+                changeGroup(action, batch) { shizukuManager.status.value == ShizukuStatus.READY }
+            }
         }
-        emitBenchmark(frozen = frozen, unfrozen = 0, startMs = benchStart)
-
-        _progressText.value = "Запускаю VPN..."
-        val startError = vpnClientManager.startVPN(client)
-        if (startError != null) {
-            AppLogger.e(TAG, "VPN start command failed: ${client.packageName}; error=$startError")
-            fail(startError)
-            return
-        }
-        AppLogger.i(TAG, "VPN start command sent: ${client.packageName}")
-
-        // Wait for VPN-up in every mode, including MANUAL. Skipping the wait for MANUAL
-        // (the previous behaviour) prematurely flipped state to ENABLED — and from
-        // launchWithVpn that meant unfreeze + launch of the protected app while the user
-        // was still tapping "Connect" in the VPN client. The app would briefly run with
-        // no tunnel (#119). MANUAL gets a longer budget because the user is in the loop.
-        val waitTimeoutMs = if (client.controlMode == VpnControlMode.MANUAL) {
-            MANUAL_VPN_WAIT_MS
-        } else {
-            AUTO_VPN_WAIT_MS
-        }
-        if (client.controlMode == VpnControlMode.MANUAL) {
-            _progressText.value = "Подключите VPN в ${client.displayName}..."
-        }
-        if (!waitForVpnOn(waitTimeoutMs)) {
-            AppLogger.e(TAG, "VPN did not become active in time: ${client.packageName}")
-            fail("VPN client ${client.displayName} did not come up in time.")
-            return
-        }
-        AppLogger.i(TAG, "VPN became active: ${client.packageName}")
-
         bumpVersion()
-        _progressText.value = null
-
-        // Compare-and-set guards the race where VpnMonitorService.onLost fires on a
-        // binder thread between waitForVpnOn succeeding and this line — it would
-        // set _state=DISABLED via applyManagedStateForVpn(false), and a plain
-        // assignment here would clobber that correct update back to ENABLED.
-        // If _state is no longer ENABLING, someone else already wrote a definitive
-        // value (ENABLED from applyManagedStateForVpn(true), DISABLED from onLost,
-        // or DISABLED from fail elsewhere) — don't overwrite.
-        _state.compareAndSet(StealthState.ENABLING, StealthState.ENABLED)
-    }
-
-    /**
-     * Disable stealth (VPN OFF): stop VPN, freeze VPN_ONLY apps.
-     * LOCAL stays frozen — they are only unfrozen by explicit launch.
-     */
-    suspend fun disable(client: SelectedVpnClient, detectedPackage: String?) = withContext(Dispatchers.Default) {
-        AppLogger.i(TAG, "disable requested, client=${client.packageName}, detected=${detectedPackage.orEmpty()}")
-        // See comment on enable() — same detached-job + join() with timeout pattern.
-        _lastError.value = null
-        _state.value = StealthState.DISABLING
-        val app = context.applicationContext as AnubisApp
-        val job = app.scope.launch { disableImpl(client, detectedPackage) }
-        currentJob = job
-        _cancellable.value = true
-        try {
-            val finished = withTimeoutOrNull(TOTAL_OP_TIMEOUT_MS) {
-                job.join(); true
-            } ?: false
-            if (!finished) {
-                job.cancel()
-            }
-            if (job.isCancelled) {
-                _progressText.value = null
-                _lastError.value = if (!finished) {
-                    "Операция превысила таймаут (${TOTAL_OP_TIMEOUT_MS / 1000} с). Попробуйте снова."
-                } else {
-                    "Операция отменена."
-                }
-                // Disable rolls forward through stopVpn → applyManagedStateForVpn(false).
-                // If the user cancelled before VPN went down, alignStateWithVpn() in
-                // finally restores ENABLED. If VPN went down already, alignStateWithVpn()
-                // pins us to DISABLED. Either way, the group rules will reapply on the
-                // next VPN-up/down event — no eager rollback needed here.
-            }
-        } finally {
-            currentJob = null
-            _cancellable.value = false
-            alignStateWithVpn()
+        if (!checkShizuku()) return false
+        val network = vpnClientManager.refreshVpnState() ?: return errorMessage("Не удалось проверить VPN.")
+        if (!GroupPolicy.allowConnection(batch.failed, network.active, confirm)) {
+            return errorMessage("Подключение отменено.")
         }
+        currentCoroutineContext().ensureActive()
+        if (!checkShizuku()) return false
+        when (vpnClientManager.refreshVpnState()?.active) {
+            true -> return true
+            null -> return errorMessage("Не удалось проверить VPN.")
+            false -> Unit
+        }
+        _progressText.value = "Запускаю VPN…"
+        val startError = vpnClientManager.startVPN(client)
+        val karing = client.knownType == VpnClientType.KARING
+        if (startError != null && !karing) return errorMessage(startError)
+        if (startError == null && client.controlMode != VpnControlMode.MANUAL) {
+            if (waitForVpnOn(AUTO_VPN_WAIT_MS)) return true
+            if (!karing) return errorMessage("VPN не подключился. Проверьте ${client.displayName}.")
+        }
+        if (karing) {
+            // Broadcast delivery does not imply consent or an allowed sender.
+            if (vpnClientManager.refreshVpnState()?.active == true) return true
+            if (!vpnClientManager.launchApp(client.packageName)) return errorMessage("Не удалось открыть Karing.")
+        }
+        _progressText.value = "Подключите VPN в ${client.displayName}…"
+        return waitForVpnOn(MANUAL_VPN_WAIT_MS) ||
+            errorMessage(if (karing) "VPN не подключён. Проверьте разрешение автоматизации Karing для ${context.packageName}."
+                else "VPN не подключён. Приложение не запущено.")
     }
 
-    private suspend fun disableImpl(client: SelectedVpnClient, detectedPackage: String?) {
-        if (vpnClientManager.vpnActive.value) {
-            _progressText.value = "Отключаю VPN..."
-            if (!stopVpn(client, detectedPackage)) {
-                _progressText.value = null
-                _lastError.value = "Не удалось отключить VPN. Приложения НЕ разморожены. Проверьте, что Anubis имеет разрешение VPN, и что выбран правильный VPN-клиент."
-                _state.value = StealthState.ENABLED
+    suspend fun disable(client: SelectedVpnClient, detectedPackage: String?, expected: Long? = null): Boolean =
+        switch(StealthState.DISABLING, TOTAL_OP_TIMEOUT_MS) {
+            val snapshot = vpnClientManager.refreshVpnState() ?: return@switch errorMessage("Не удалось проверить VPN.")
+            if (expected != null && expected != snapshot.handle) return@switch false
+            _progressText.value = "Отключаю VPN…"
+            val stopped = !snapshot.active || stopVpn(client, detectedPackage, snapshot.handle!!)
+            _state.value = StealthState.UNFREEZING
+            reconcile(explicit = true)
+            if (!stopped || vpnClientManager.refreshVpnState()?.active != false) {
+                errorMessage("VPN не отключён. Проверьте подключение в VPN-клиенте.")
+            } else true
+        }
+
+    suspend fun launchWithVpn(packageName: String, vpnClient: SelectedVpnClient, confirm: FreezeConfirmation) {
+        _lastError.value = null
+        if (vpnClientManager.refreshVpnState()?.active != true) {
+            if (!enable(vpnClient, confirm)) return
+            if (!app.awaitLaunchWindow()) {
+                errorMessage("Запуск отменён. Проверьте VPN и Shizuku.")
                 return
             }
         }
-
-        _progressText.value = "Размораживаю..."
-        _state.value = StealthState.UNFREEZING
-        // After confirmed VPN shutdown, align managed groups with the new network state.
-        applyManagedStateForVpn(active = false)
-        _progressText.value = null
+        launchChecked(packageName, needsVpn = true)
     }
 
-    private fun alignStateWithVpn() {
-        val current = _state.value
-        if (current == StealthState.ENABLING
-            || current == StealthState.DISABLING
-            || current == StealthState.UNFREEZING
-        ) {
-            _state.value = if (vpnClientManager.vpnActive.value) {
-                StealthState.ENABLED
-            } else {
-                StealthState.DISABLED
+    suspend fun launchLocal(packageName: String, vpnClient: SelectedVpnClient, detectedPackage: String?) {
+        _lastError.value = null
+        val network = vpnClientManager.refreshVpnState() ?: return
+        if (network.active && !disable(vpnClient, detectedPackage, network.handle)) return
+        launchChecked(packageName, needsVpn = false)
+    }
+
+    private suspend fun launchChecked(pkg: String, needsVpn: Boolean) = withContext(Dispatchers.IO) {
+        fun allowed() = GroupPolicy.canLaunch(needsVpn, vpnClientManager.refreshVpnState()?.active, ready())
+        val launched = app.groupOpMutex.withLock {
+            if (!allowed()) return@withLock false
+            if (shizukuManager.isAppFrozen(pkg)) {
+                val result = shizukuManager.unfreezeApp(pkg)
+                logShizukuFailure("launch.unfreeze", pkg, result)
+                bumpVersion()
+                if (result.isFailure) return@withLock false
             }
+            // The PM launch-intent poll can take 1.5 s. Check again after the poll.
+            vpnClientManager.launchApp(pkg, ::allowed)
         }
-    }
-
-    /**
-     * VPN already active on app start — just freeze LOCAL.
-     */
-    suspend fun freezeOnly() {
-        _lastError.value = null
-        if (_paused.value) {
-            AppLogger.i(TAG, "freezeOnly skipped: orchestrator paused")
-            return
+        if (!launched) {
+            errorMessage("Приложение не запущено. Проверьте VPN и Shizuku.")
+            reconcile(explicit = true)
         }
-        if (!checkShizuku()) return
-        // Handle external/manual VPN activation using the same managed-group rules.
-        applyManagedStateForVpn(active = true)
-    }
-
-    /**
-     * VPN turned OFF — freeze VPN_ONLY group.
-     */
-    suspend fun freezeVpnOnly() {
-        if (_paused.value) {
-            AppLogger.i(TAG, "freezeVpnOnly skipped: orchestrator paused")
-            return
-        }
-        if (!checkShizuku()) return
-        // Handle external/manual VPN shutdown using the same managed-group rules.
-        applyManagedStateForVpn(active = false)
-    }
-
-    /**
-     * Launch app from LAUNCH_VPN or VPN_ONLY group:
-     * freeze LOCAL → start VPN → unfreeze this app → launch.
-     */
-    suspend fun launchWithVpn(packageName: String, vpnClient: SelectedVpnClient) {
-        _lastError.value = null
-
-        if (_state.value != StealthState.ENABLED) {
-            enable(vpnClient)
-            if (_state.value != StealthState.ENABLED) return
-        }
-
-        if (shizukuManager.isAppFrozen(packageName)) {
-            val result = shizukuManager.unfreezeApp(packageName)
-            logShizukuFailure("launchWithVpn.unfreezeApp", packageName, result)
-            bumpVersion()
-        }
-
-        vpnClientManager.launchApp(packageName)
-    }
-
-    /**
-     * Launch LOCAL app: stop VPN → freeze VPN_ONLY → unfreeze app → launch.
-     */
-    suspend fun launchLocal(
-        packageName: String,
-        vpnClient: SelectedVpnClient,
-        detectedPackage: String?
-    ) {
-        _lastError.value = null
-
-        if (_state.value == StealthState.ENABLED || vpnClientManager.vpnActive.value) {
-            disable(vpnClient, detectedPackage)
-            if (vpnClientManager.vpnActive.value) {
-                _lastError.value = "Не удалось отключить VPN. Приложение не запущено. Проверьте, что Anubis имеет разрешение VPN, и что выбран правильный VPN-клиент."
-                return
-            }
-        }
-
-        if (shizukuManager.isAppFrozen(packageName)) {
-            val result = shizukuManager.unfreezeApp(packageName)
-            logShizukuFailure("launchLocal.unfreezeApp", packageName, result)
-            bumpVersion()
-        }
-
-        vpnClientManager.launchApp(packageName)
     }
 
     /**
      * Manual freeze/unfreeze from context menu.
      */
     suspend fun toggleAppFrozen(packageName: String) {
-        if (!checkShizuku()) return
-        if (shizukuManager.isAppFrozen(packageName)) {
-            val result = shizukuManager.unfreezeApp(packageName)
-            logShizukuFailure("toggleAppFrozen.unfreezeApp", packageName, result)
-        } else {
-            val result = shizukuManager.freezeApp(packageName)
-            logShizukuFailure("toggleAppFrozen.freezeApp", packageName, result)
+        app.groupOpMutex.withLock {
+            if (!checkShizuku()) return
+            val frozen = shizukuManager.isAppFrozen(packageName)
+            val result = if (frozen) shizukuManager.unfreezeApp(packageName)
+                else shizukuManager.freezeApp(packageName)
+            logShizukuFailure("toggleAppFrozen", packageName, result)
+            if (result.isFailure || shizukuManager.isAppFrozen(packageName) == frozen) {
+                errorMessage("Не удалось изменить состояние приложения. Проверьте Shizuku.")
+            }
+            bumpVersion()
         }
-        bumpVersion()
     }
 
     // --- Helpers ---
@@ -443,7 +346,13 @@ class StealthOrchestrator(
         _frozenVersion.value++
     }
 
-    private suspend fun stopVpn(client: SelectedVpnClient, detectedPackage: String?): Boolean {
+    private suspend fun stopVpn(client: SelectedVpnClient, detectedPackage: String?, handle: Long): Boolean {
+        if (vpnClientManager.refreshVpnState()?.handle != handle) return false
+        if (client.knownType == VpnClientType.KARING) {
+            // Karing can authenticate this sender. Do not force-stop another client's tunnel.
+            vpnClientManager.stopVPN(client)
+            return waitForVpnOff(VPN_OFF_WAIT_AFTER_API_STOP_MS)
+        }
         AppLogger.i(TAG, "Stopping VPN requested: client=${client.packageName}, detected=${detectedPackage.orEmpty()}")
         // Step 1: API stop — only for SEPARATE mode (explicit stop command).
         // TOGGLE is unreliable for stop (can re-enable immediately), skip to dummy VPN.
@@ -456,6 +365,7 @@ class StealthOrchestrator(
         }
 
         // Step 2: Dummy VPN — take over as VPN, system kills theirs
+        if (vpnClientManager.refreshVpnState()?.handle != handle) return false
         StealthVpnService.disconnect(context)
         if (waitForVpnOff(VPN_OFF_WAIT_AFTER_DUMMY_MS)) {
             AppLogger.i(TAG, "VPN stopped after dummy takeover: ${client.packageName}")
@@ -463,6 +373,7 @@ class StealthOrchestrator(
         }
 
         // Step 3: Force-stop the detected VPN app
+        if (vpnClientManager.refreshVpnState()?.handle != handle) return false
         val pkg = detectedPackage ?: client.packageName
         shizukuManager.forceStopApp(pkg)
             .also { logShizukuFailure("stopVpn.forceStopApp", pkg, it) }
@@ -475,73 +386,66 @@ class StealthOrchestrator(
         return stopped
     }
 
-    private suspend fun checkShizuku(): Boolean {
-        if (!shizukuManager.isAvailable()) { fail("Shizuku не запущен."); return false }
-        if (!shizukuManager.hasPermission()) { fail("Нет разрешения Shizuku."); return false }
-        return true
+    private class Batch {
+        val failed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val frozen = AtomicInteger()
+        val unfrozen = AtomicInteger()
     }
 
-    /** Returns the number of apps actually transitioned (already-frozen apps are skipped). */
-    private suspend fun freezeGroup(group: AppGroup): Int {
-        val packages = repository.getPackagesByGroup(group)
-        val sem = Semaphore(FREEZE_CONCURRENCY)
-        val counter = AtomicInteger(0)
-        coroutineScope {
-            packages.map { pkg ->
-                async {
-                    sem.withPermit {
-                        if (shizukuManager.isAppInstalled(pkg) && !shizukuManager.isAppFrozen(pkg)) {
-                            val result = shizukuManager.freezeApp(pkg)
-                            logShizukuFailure("freezeGroup.freezeApp", pkg, result)
-                            if (result.isSuccess) {
-                                counter.incrementAndGet()
-                            }
-                        }
-                    }
-                }
-            }.awaitAll()
-        }
-        return counter.get()
-    }
-
-    private suspend fun unfreezeGroup(group: AppGroup): Int {
-        val packages = repository.getPackagesByGroup(group).toList()
-        if (AppSettings.shouldUseLauncherSafeMode(context)) {
-            var transitioned = 0
-            packages.forEachIndexed { index, pkg ->
-                if (shizukuManager.isAppInstalled(pkg) && shizukuManager.isAppFrozen(pkg)) {
-                    val result = shizukuManager.unfreezeApp(pkg)
-                    logShizukuFailure("unfreezeGroup.unfreezeApp", pkg, result)
-                    if (result.isSuccess) {
-                        transitioned++
-                    }
-                }
-                // On MIUI/HyperOS and some OEM launchers, bursts of package-enabled events
-                // are handled as repeated "new app" inserts and produce duplicate icons.
-                if (index < packages.lastIndex) {
-                    delay(LAUNCHER_SAFE_UNFREEZE_DELAY_MS)
-                }
+    private suspend fun changeGroup(action: GroupAction, batch: Batch, current: () -> Boolean) {
+        val packages = repository.getPackagesByGroup(action.group)
+        suspend fun change(pkg: String) {
+            if (!shizukuManager.isAppInstalled(pkg) || shizukuManager.isAppFrozen(pkg) == action.freeze) return
+            if (!current()) return
+            val result = if (action.freeze) shizukuManager.freezeApp(pkg) else shizukuManager.unfreezeApp(pkg)
+            logShizukuFailure(action.group.name, pkg, result)
+            if (result.isFailure || shizukuManager.isAppFrozen(pkg) != action.freeze) {
+                batch.failed.add(pkg)
+            } else {
+                (if (action.freeze) batch.frozen else batch.unfrozen).incrementAndGet()
             }
-            return transitioned
         }
-        val sem = Semaphore(FREEZE_CONCURRENCY)
-        val counter = AtomicInteger(0)
-        coroutineScope {
-            packages.map { pkg ->
-                async {
-                    sem.withPermit {
-                        if (shizukuManager.isAppInstalled(pkg) && shizukuManager.isAppFrozen(pkg)) {
-                            val result = shizukuManager.unfreezeApp(pkg)
-                            logShizukuFailure("unfreezeGroup.unfreezeApp", pkg, result)
-                            if (result.isSuccess) {
-                                counter.incrementAndGet()
-                            }
-                        }
-                    }
-                }
-            }.awaitAll()
+        if (!action.freeze && AppSettings.shouldUseLauncherSafeMode(context)) {
+            for (pkg in packages) {
+                if (!current()) break
+                change(pkg)
+                delay(LAUNCHER_SAFE_UNFREEZE_DELAY_MS)
+            }
+        } else {
+            val sem = Semaphore(FREEZE_CONCURRENCY)
+            coroutineScope {
+                packages.map { pkg -> async { sem.withPermit { change(pkg) } } }.awaitAll()
+            }
         }
-        return counter.get()
+    }
+
+    /** Read again under the lock. A queued ON callback must never thaw apps after a drop. */
+    suspend fun reconcile(explicit: Boolean = false, boot: Boolean = false) = withContext(Dispatchers.IO) {
+        app.groupOpMutex.withLock {
+            if (!ready() || (!explicit && paused.value)) return@withLock
+            val expected = vpnClientManager.refreshVpnState() ?: return@withLock
+            val started = System.currentTimeMillis()
+            val batch = Batch()
+            fun current() = (explicit || !paused.value) &&
+                shizukuManager.status.value == ShizukuStatus.READY &&
+                vpnClientManager.refreshVpnState() == expected
+
+            val completed = GroupPolicy.apply(expected.active, boot, ::current) {
+                // Never delay freezing VPN-only apps during an aborted connection.
+                // Only postpone restoring local notifications until preparation ends.
+                if (it.freeze || expected.active || !preparing) changeGroup(it, batch, ::current)
+            }
+            bumpVersion()
+            emitBenchmark(batch.frozen.get(), batch.unfrozen.get(), started)
+            if (!completed) return@withLock
+            syncState()
+            _problems.value = batch.failed.sorted()
+            if (problems.value.isNotEmpty()) {
+                AppLogger.i(TAG, "Group rule failures: ${problems.value.size}, VPN active=${expected.active}")
+            }
+            app.alerts.report(expected, problems.value)
+            if (!expected.active && !preparing) freezeSelectedVpnClientIfNeeded()
+        }
     }
 
     private fun emitBenchmark(frozen: Int, unfrozen: Int, startMs: Long) {
@@ -558,35 +462,11 @@ class StealthOrchestrator(
         _benchmark.tryEmit(msg)
     }
 
-    private suspend fun applyManagedStateForVpn(active: Boolean) {
-        val mutex = (context.applicationContext as AnubisApp).groupOpMutex
-        val benchStart = System.currentTimeMillis()
-        var frozen = 0
-        var unfrozen = 0
-        mutex.withLock {
-            if (active) {
-                frozen += freezeGroup(AppGroup.LOCAL)
-                // LOCAL_AUTO_UNFREEZE: freeze unconditionally when VPN comes up — that's the whole point of the group.
-                frozen += freezeGroup(AppGroup.LOCAL_AUTO_UNFREEZE)
-                _state.value = StealthState.ENABLED
-            } else {
-                frozen += freezeGroup(AppGroup.VPN_ONLY)
-                // LOCAL_AUTO_UNFREEZE: unfreeze unconditionally when VPN goes down — that's the whole point of the group.
-                unfrozen += unfreezeGroup(AppGroup.LOCAL_AUTO_UNFREEZE)
-                freezeSelectedVpnClientIfNeeded()
-                _state.value = StealthState.DISABLED
-            }
-        }
-        emitBenchmark(frozen = frozen, unfrozen = unfrozen, startMs = benchStart)
-        bumpVersion()
-    }
-
     private suspend fun waitForVpnOff(timeoutMs: Long): Boolean {
         val steps = (timeoutMs / 200).toInt()
         repeat(steps) {
             delay(200)
-            vpnClientManager.refreshVpnState()
-            if (!vpnClientManager.vpnActive.value) return true
+            if (vpnClientManager.refreshVpnState()?.active == false) return true
         }
         return false
     }
@@ -595,24 +475,9 @@ class StealthOrchestrator(
         val steps = (timeoutMs / 200).toInt()
         repeat(steps) {
             delay(200)
-            vpnClientManager.refreshVpnState()
-            if (vpnClientManager.vpnActive.value) return true
+            if (vpnClientManager.refreshVpnState()?.active == true) return true
         }
         return false
-    }
-
-    private suspend fun fail(message: String) {
-        _progressText.value = null
-        // Restore the DISABLED state cleanly. enableImpl froze LOCAL and
-        // LOCAL_AUTO_UNFREEZE before starting the VPN — if startVPN errors or
-        // waitForVpnOn times out, those groups stay frozen even though the user
-        // is back to a VPN-off state where LOCAL_AUTO_UNFREEZE should be thawed
-        // (#99 — "apps stayed frozen after a failed VPN start"). The canonical
-        // DISABLED-state application (re-freeze idle client, unfreeze
-        // LOCAL_AUTO_UNFREEZE, set _state) handles all of it; it's the same path
-        // we run on user-cancelled enable().
-        applyManagedStateForVpn(active = false)
-        _lastError.value = message
     }
 
     private suspend fun freezeSelectedVpnClientIfNeeded() {

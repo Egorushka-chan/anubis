@@ -1,6 +1,11 @@
 package sgnv.anubis.app
 
 import android.app.Application
+import android.app.Activity
+import android.os.Bundle
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
@@ -8,6 +13,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
+import sgnv.anubis.app.service.ProtectionAlerts
+import sgnv.anubis.app.service.ProtectionActionActivity
+import sgnv.anubis.app.service.StealthWidgetProvider
+import sgnv.anubis.app.service.StealthTileService
+import sgnv.anubis.app.shizuku.ShizukuStatus
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import sgnv.anubis.app.data.db.AppDatabase
 import sgnv.anubis.app.data.repository.AppRepository
@@ -18,6 +34,7 @@ import sgnv.anubis.app.vpn.VpnClientManager
 
 class AnubisApp : Application() {
 
+    val alerts by lazy { ProtectionAlerts(this) }
     val database: AppDatabase by lazy { AppDatabase.getInstance(this) }
     lateinit var shizukuManager: ShizukuManager
         private set
@@ -57,6 +74,29 @@ class AnubisApp : Application() {
     @Volatile
     private var previousUncaughtExceptionHandler: Thread.UncaughtExceptionHandler? = null
 
+    private val foreground = MutableStateFlow(false)
+
+    // Android can silently reject startActivity when the manual client covers us.
+    // Keep the target frozen until a user-visible activity can perform the launch.
+    suspend fun awaitLaunchWindow(): Boolean {
+        if (foreground.value) return true
+        val network = vpnClientManager.refreshVpnState() ?: return false
+        alerts.promptReturn()
+        return try {
+            withTimeoutOrNull(90_000) {
+                combine(foreground, vpnClientManager.snapshot, shizukuManager.status) { visible, vpn, access ->
+                    when {
+                        vpn != network || access != ShizukuStatus.READY -> false
+                        visible -> true
+                        else -> null
+                    }
+                }.first { it != null }
+            } == true
+        } finally {
+            alerts.clearReturn()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         AppLogger.init(this)
@@ -69,6 +109,21 @@ class AnubisApp : Application() {
             HiddenApiBypass.addHiddenApiExemptions("L")
         }
 
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            private var resumed = 0
+            // Notification actions must not release a pending app launch.
+            override fun onActivityResumed(activity: Activity) {
+                if (activity !is ProtectionActionActivity) foreground.value = ++resumed > 0
+            }
+            override fun onActivityPaused(activity: Activity) {
+                if (activity !is ProtectionActionActivity) foreground.value = --resumed > 0
+            }
+            override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        })
         createNotificationChannel()
 
         // Init Shizuku once — all components share this instance
@@ -78,6 +133,47 @@ class AnubisApp : Application() {
         // Start VPN monitoring at process level — VpnClientManager's NetworkCallback
         // and _vpnActive StateFlow are shared by UI and VpnMonitorService.
         vpnClientManager.startMonitoringVpn()
+        observeProtection()
+    }
+
+    // The service keeps the process alive. This is the single consumer of VPN,
+    // Shizuku and pause changes, including the first snapshot after a restart.
+    private fun observeProtection() {
+        scope.launch {
+            var wasReady = false
+            shizukuManager.status.collectLatest { access ->
+                // Initial binder delivery is asynchronous. A real loss after READY
+                // must alert immediately, even while package calls are still running.
+                if (!wasReady && access != ShizukuStatus.READY) delay(1_500)
+                wasReady = access == ShizukuStatus.READY
+                alerts.accessChanged(access)
+                if (!wasReady) alerts.clearFailures()
+                StealthTileService.refresh(this@AnubisApp)
+            }
+        }
+        scope.launch {
+            combine(vpnClientManager.snapshot, shizukuManager.status, orchestrator.paused) {
+                network, access, paused -> Triple(network, access, paused)
+            }.conflate().collect { (network, access, paused) ->
+                try {
+                    orchestrator.syncState()
+                    if (network != null && access == ShizukuStatus.READY && !paused) {
+                        orchestrator.reconcile()
+                    } else {
+                        alerts.clearFailures()
+                    }
+                    StealthWidgetProvider.updateAllWidgets(this@AnubisApp)
+                    StealthTileService.refresh(this@AnubisApp)
+                    if (network?.active == true && access == ShizukuStatus.READY) {
+                        scope.launch { vpnClientManager.detectActiveVpnClient() }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    AppLogger.e(TAG, "Could not apply VPN state", e)
+                }
+            }
+        }
     }
 
     override fun onTerminate() {

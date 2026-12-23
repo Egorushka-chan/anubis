@@ -13,6 +13,7 @@ import sgnv.anubis.app.data.model.AppGroup
 import sgnv.anubis.app.data.model.InstalledAppInfo
 import sgnv.anubis.app.data.model.ManagedApp
 import sgnv.anubis.app.data.model.NetworkInfo
+import sgnv.anubis.app.service.FreezeConfirmation
 import sgnv.anubis.app.service.StealthState
 import sgnv.anubis.app.service.StealthVpnService
 import sgnv.anubis.app.service.VpnMonitorService
@@ -62,6 +63,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val stealthState: StateFlow<StealthState> = orchestrator.state
     val lastError: StateFlow<String?> = orchestrator.lastError
+    val vpnSnapshot = vpnClientManager.snapshot
     val vpnActive: StateFlow<Boolean> = vpnClientManager.vpnActive
     val activeVpnClient: StateFlow<VpnClientType?> = vpnClientManager.activeVpnClient
     val activeVpnPackage: StateFlow<String?> = vpnClientManager.activeVpnPackage
@@ -87,7 +89,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Easter-egg: "Заморожено N за X с" / "Разморожено ..." — direct pass-through. */
     val benchmark: SharedFlow<String> = orchestrator.benchmark
 
-    fun getVpnPermissionIntent(): Intent? = StealthVpnService.prepareVpn(getApplication())
+    val problems = orchestrator.problems
+    val alertsEnabled = MutableStateFlow(app.alerts.enabled())
+
+    fun refreshAlerts() {
+        val wasEnabled = alertsEnabled.value
+        alertsEnabled.value = app.alerts.enabled()
+        if (!wasEnabled && alertsEnabled.value) {
+            app.alerts.accessChanged(shizukuStatus.value)
+            if (shizukuStatus.value == ShizukuStatus.READY) {
+                vpnClientManager.snapshot.value?.let { app.alerts.report(it, problems.value) }
+            }
+        }
+    }
+
+    fun getVpnPermissionIntent(): Intent? =
+        if (_selectedVpnClient.value.knownType == VpnClientType.KARING ||
+            activeVpnClient.value == VpnClientType.KARING ||
+            shizukuStatus.value != ShizukuStatus.READY) null
+        else StealthVpnService.prepareVpn(getApplication())
 
     private val _installedApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
     val installedApps: StateFlow<List<InstalledAppInfo>> = _installedApps
@@ -100,7 +120,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val localAutoUnfreezeApps: StateFlow<List<ManagedApp>> = _localAutoUnfreezeApps
 
     private val _vpnOnlyApps = MutableStateFlow<List<ManagedApp>>(emptyList())
+    private val _vpnAutoApps = MutableStateFlow<List<ManagedApp>>(emptyList())
     val vpnOnlyApps: StateFlow<List<ManagedApp>> = _vpnOnlyApps
+    val vpnAutoApps: StateFlow<List<ManagedApp>> = _vpnAutoApps
 
     private val _launchVpnApps = MutableStateFlow<List<ManagedApp>>(emptyList())
     val launchVpnApps: StateFlow<List<ManagedApp>> = _launchVpnApps
@@ -165,7 +187,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         loadSelectedClient()
         loadInstalledApps()
         loadGroupedApps()
-        scheduleAutoFreeze()
         observeVpnState()
         loadBackgroundMonitoring()
         loadLauncherSafeMode()
@@ -174,69 +195,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         autoCheckForUpdates()
     }
 
-    /** Watch VPN state changes — auto-freeze, sync state, refresh network */
     private fun observeVpnState() {
         viewModelScope.launch {
-            var prevActive = vpnClientManager.vpnActive.value
-            vpnClientManager.vpnActive.collect { active ->
-                if (active != prevActive) {
-                    prevActive = active
-
-                    if (active) {
-                        // VPN turned ON (possibly outside Anubis) — freeze LOCAL apps
-                        orchestrator.freezeOnly()
-                    } else {
-                        // VPN turned OFF — freeze VPN_ONLY apps
-                        orchestrator.freezeVpnOnly()
-                    }
-
-                    orchestrator.syncState()
-
-                    delay(500)
-                    refreshNetworkInfo()
-                }
+            vpnClientManager.vpnActive.collect {
+                delay(500)
+                refreshNetworkInfo()
             }
         }
     }
 
-    fun toggleStealth() {
+    fun toggleStealth(confirm: FreezeConfirmation) {
         if (!ensureShizukuReadyForAction()) return
         viewModelScope.launch {
-            if (stealthState.value == StealthState.DISABLED) {
-                orchestrator.enable(_selectedVpnClient.value)
-            } else if (stealthState.value == StealthState.ENABLED) {
-                val detectedPkg = vpnClientManager.activeVpnPackage.value
-                val detectedClient = vpnClientManager.activeVpnClient.value
-                val clientToStop = if (detectedClient != null) {
-                    AppSettings.loadSelectedVpnClient(getApplication(), detectedClient.packageName)
-                } else vpnClientManager.activeVpnPackage.value?.let {
-                    AppSettings.loadSelectedVpnClient(getApplication(), it)
-                }
-                    ?: _selectedVpnClient.value
-                orchestrator.disable(clientToStop, detectedPkg)
+            val network = vpnClientManager.refreshVpnState() ?: return@launch
+            if (!network.active) {
+                orchestrator.enable(_selectedVpnClient.value, confirm)
+            } else {
+                vpnClientManager.detectActiveVpnClient()
+                val pkg = vpnClientManager.activeVpnPackage.value
+                orchestrator.disable(AppSettings.loadSelectedVpnClient(app, pkg), pkg, network.handle)
             }
         }
     }
 
-    fun launchWithVpn(packageName: String) {
+    fun launchWithVpn(packageName: String, confirm: FreezeConfirmation) {
         if (!ensureShizukuReadyForAction()) return
         viewModelScope.launch {
-            orchestrator.launchWithVpn(packageName, _selectedVpnClient.value)
+            orchestrator.launchWithVpn(packageName, _selectedVpnClient.value, confirm)
         }
     }
 
     fun launchLocal(packageName: String) {
         if (!ensureShizukuReadyForAction()) return
         viewModelScope.launch {
-            val detectedPkg = vpnClientManager.activeVpnPackage.value
-            val detectedClient = vpnClientManager.activeVpnClient.value
-            val clientToStop = if (detectedClient != null) {
-                AppSettings.loadSelectedVpnClient(getApplication(), detectedClient.packageName)
-            } else detectedPkg?.let {
-                AppSettings.loadSelectedVpnClient(getApplication(), it)
-            }
-                ?: _selectedVpnClient.value
-            orchestrator.launchLocal(packageName, clientToStop, detectedPkg)
+            vpnClientManager.refreshVpnState()
+            vpnClientManager.detectActiveVpnClient()
+            val pkg = vpnClientManager.activeVpnPackage.value
+            orchestrator.launchLocal(packageName, AppSettings.loadSelectedVpnClient(app, pkg), pkg)
         }
     }
 
@@ -358,6 +353,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun cycleAppGroup(packageName: String) {
         viewModelScope.launch {
             repository.cycleGroup(packageName)
+            orchestrator.reconcile()
             loadInstalledApps()
             loadGroupedApps()
         }
@@ -367,6 +363,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAppGroup(packageName: String, group: AppGroup) {
         viewModelScope.launch {
             repository.setAppGroup(packageName, group)
+            orchestrator.reconcile()
             loadInstalledApps()
             loadGroupedApps()
         }
@@ -385,6 +382,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.setAppGroup(packageName, group)
         }
         if (packageNames.isNotEmpty()) {
+            orchestrator.reconcile()
             loadInstalledApps()
             loadGroupedApps()
         }
@@ -491,6 +489,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _localApps.value = repository.getAppsByGroup(AppGroup.LOCAL)
             _localAutoUnfreezeApps.value = repository.getAppsByGroup(AppGroup.LOCAL_AUTO_UNFREEZE)
             _vpnOnlyApps.value = repository.getAppsByGroup(AppGroup.VPN_ONLY)
+            _vpnAutoApps.value = repository.getAppsByGroup(AppGroup.VPN_AUTO_UNFREEZE)
             _launchVpnApps.value = repository.getAppsByGroup(AppGroup.LAUNCH_VPN)
         }
     }
@@ -593,44 +592,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onResume() {
+        vpnClientManager.startMonitoringVpn()
         shizukuManager.refreshStatus()
         if (shizukuManager.status.value == ShizukuStatus.READY) {
             shizukuManager.bindUserService()
         }
         vpnClientManager.refreshVpnState()
         orchestrator.syncState()
+        refreshAlerts()
         refreshVpnClients()
         viewModelScope.launch { vpnClientManager.detectActiveVpnClient() }
         loadInstalledApps()
         loadGroupedApps()
-        scheduleAutoFreeze()
-    }
-
-    private fun scheduleAutoFreeze() {
-        viewModelScope.launch {
-            // Shizuku is initialized in Application.onCreate — just bind UserService
-            if (shizukuManager.status.value == ShizukuStatus.READY) {
-                shizukuManager.awaitUserService(500)
-                vpnClientManager.detectActiveVpnClient()
-            } else {
-                // First launch or Shizuku not yet ready — brief wait
-                repeat(5) {
-                    delay(300)
-                    if (shizukuManager.status.value == ShizukuStatus.READY) {
-                        shizukuManager.awaitUserService(500)
-                        vpnClientManager.detectActiveVpnClient()
-                        return@repeat
-                    }
-                }
-            }
-
-            if (vpnClientManager.vpnActive.value
-                && stealthState.value == StealthState.DISABLED
-                && shizukuManager.status.value == ShizukuStatus.READY
-            ) {
-                orchestrator.freezeOnly()
-            }
-        }
     }
 
     private suspend fun fetchNetworkInfo(): NetworkInfo? = withContext(Dispatchers.IO) {
@@ -785,6 +758,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val prefs = AppSettings.prefs(app)
                     setBackgroundMonitoring(prefs.getBoolean(AppSettings.KEY_BACKGROUND_MONITORING, false))
 
+                    orchestrator.reconcile()
                     loadInstalledApps()
                     loadGroupedApps()
                     loadLauncherSafeMode()

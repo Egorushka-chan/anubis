@@ -97,12 +97,14 @@ fun AddAppSheet(
         AppGroup.LOCAL -> stringResource(R.string.group_label_no_vpn)
         AppGroup.LOCAL_AUTO_UNFREEZE -> stringResource(R.string.add_app_sheet_group_local_auto_full)
         AppGroup.VPN_ONLY -> stringResource(R.string.app_list_legend_label_vpn_only)
+        AppGroup.VPN_AUTO_UNFREEZE -> stringResource(R.string.vpn_auto_label)
         AppGroup.LAUNCH_VPN -> stringResource(R.string.group_label_with_vpn)
     }
     val groupColor = when (targetGroup) {
         AppGroup.LOCAL -> MaterialTheme.colorScheme.error
         AppGroup.LOCAL_AUTO_UNFREEZE -> MaterialTheme.colorScheme.secondary
         AppGroup.VPN_ONLY -> MaterialTheme.colorScheme.tertiary
+        AppGroup.VPN_AUTO_UNFREEZE -> MaterialTheme.colorScheme.secondary
         AppGroup.LAUNCH_VPN -> MaterialTheme.colorScheme.primary
     }
 
@@ -196,12 +198,14 @@ fun AddAppSheet(
                                 AppGroup.LOCAL -> stringResource(R.string.group_label_no_vpn)
                                 AppGroup.LOCAL_AUTO_UNFREEZE -> stringResource(R.string.group_label_notify_short)
                                 AppGroup.VPN_ONLY -> stringResource(R.string.app_list_legend_label_vpn_only)
+                                AppGroup.VPN_AUTO_UNFREEZE -> stringResource(R.string.vpn_auto_label)
                                 AppGroup.LAUNCH_VPN -> stringResource(R.string.group_label_with_vpn)
                             }
                             val currentColor = when (app.group) {
                                 AppGroup.LOCAL -> MaterialTheme.colorScheme.error
                                 AppGroup.LOCAL_AUTO_UNFREEZE -> MaterialTheme.colorScheme.secondary
                                 AppGroup.VPN_ONLY -> MaterialTheme.colorScheme.tertiary
+                                AppGroup.VPN_AUTO_UNFREEZE -> MaterialTheme.colorScheme.secondary
                                 AppGroup.LAUNCH_VPN -> MaterialTheme.colorScheme.primary
                             }
                             Text(

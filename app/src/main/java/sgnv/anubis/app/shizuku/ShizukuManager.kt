@@ -10,6 +10,7 @@ import sgnv.anubis.app.IUserService
 import sgnv.anubis.app.util.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -74,6 +75,15 @@ class ShizukuManager(private val packageManager: PackageManager) {
         Shizuku.removeBinderReceivedListener(binderReceivedListener)
         Shizuku.removeBinderDeadListener(binderDeadListener)
         Shizuku.removeRequestPermissionResultListener(permissionResultListener)
+    }
+
+    // A cold start from a tile or shortcut can precede delivery of the binder.
+    suspend fun awaitInitialStatus(): ShizukuStatus {
+        refreshStatus()
+        if (status.value == ShizukuStatus.NOT_RUNNING) {
+            withTimeoutOrNull(1_500) { status.first { it != ShizukuStatus.NOT_RUNNING } }
+        }
+        return status.value
     }
 
     fun refreshStatus() {

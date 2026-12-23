@@ -424,11 +424,10 @@ object VpnClientControls {
         // on devices that grant expedited quota. Not wired here; users select Tailscale
         // via "Other client" until upstream fix lands.
 
-        // Karing (Flutter): only MainActivity + TileService exported — no broadcast/activity
-        // API surface for external start/stop. MANUAL.
+        // Karing accepts package-targeted broadcasts directly from Anubis.
         VpnClientType.KARING to VpnClientControl(
             clientType = VpnClientType.KARING,
-            mode = VpnControlMode.MANUAL,
+            mode = VpnControlMode.SEPARATE,
         ),
 
     )

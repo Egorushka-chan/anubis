@@ -78,6 +78,9 @@ import sgnv.anubis.app.service.StealthState
 import sgnv.anubis.app.settings.HomeSortMode
 import sgnv.anubis.app.shizuku.SHIZUKU_PACKAGE
 import sgnv.anubis.app.shizuku.ShizukuStatus
+import sgnv.anubis.app.service.freezeConfirmation
+import sgnv.anubis.app.service.ProtectionActionActivity
+import sgnv.anubis.app.service.ProtectionAlerts
 import sgnv.anubis.app.shizuku.shizukuUnavailableMessageRes
 import sgnv.anubis.app.ui.MainViewModel
 import sgnv.anubis.app.ui.util.renderToImageBitmap
@@ -96,7 +99,8 @@ fun HomeScreen(
     val stealthState by viewModel.stealthState.collectAsState()
     val lastError by viewModel.lastError.collectAsState()
     val shizukuStatus by viewModel.shizukuStatus.collectAsState()
-    val vpnActive by viewModel.vpnActive.collectAsState()
+    val snapshot by viewModel.vpnSnapshot.collectAsState()
+    val vpnActive = snapshot?.active == true
     val activeVpnClient by viewModel.activeVpnClient.collectAsState()
     val activeVpnPackage by viewModel.activeVpnPackage.collectAsState()
     val networkInfo by viewModel.networkInfo.collectAsState()
@@ -104,6 +108,7 @@ fun HomeScreen(
 
     val localApps by viewModel.localApps.collectAsState()
     val localAutoUnfreezeApps by viewModel.localAutoUnfreezeApps.collectAsState()
+    val vpnAutoApps by viewModel.vpnAutoApps.collectAsState()
     val vpnOnlyApps by viewModel.vpnOnlyApps.collectAsState()
     val launchVpnApps by viewModel.launchVpnApps.collectAsState()
     val installedApps by viewModel.installedApps.collectAsState()
@@ -114,6 +119,10 @@ fun HomeScreen(
     val dangerousAppWarning by viewModel.dangerousAppWarning.collectAsState()
     val manualUnfreezeWarning by viewModel.manualUnfreezeWarning.collectAsState()
 
+    val host = LocalContext.current
+    val problems by viewModel.problems.collectAsState()
+    val alertsEnabled by viewModel.alertsEnabled.collectAsState()
+    val incomplete = snapshot == null || shizukuStatus != ShizukuStatus.READY || problems.isNotEmpty()
     val isEnabled = stealthState == StealthState.ENABLED
     val isTransitioning = stealthState == StealthState.ENABLING
         || stealthState == StealthState.DISABLING
@@ -136,7 +145,7 @@ fun HomeScreen(
 
     val statusColor by animateColorAsState(
         when (stealthState) {
-            StealthState.ENABLED -> Color(0xFF2E7D32)
+            StealthState.ENABLED -> if (incomplete || paused) Color(0xFFB45309) else Color(0xFF2E7D32)
             StealthState.ENABLING, StealthState.DISABLING, StealthState.UNFREEZING -> Color(0xFFF57F17)
             StealthState.DISABLED -> MaterialTheme.colorScheme.surfaceVariant
         },
@@ -225,7 +234,11 @@ fun HomeScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         when (stealthState) {
-                            StealthState.ENABLED -> stringResource(R.string.home_status_enabled)
+                            StealthState.ENABLED -> when {
+                                incomplete -> "Защита неполная"
+                                paused -> "Защита на паузе"
+                                else -> stringResource(R.string.home_status_enabled)
+                            }
                             StealthState.ENABLING -> stringResource(R.string.home_status_enabling)
                             StealthState.DISABLING -> stringResource(R.string.home_status_disabling)
                             StealthState.UNFREEZING -> stringResource(R.string.home_status_unfreezing)
@@ -238,6 +251,7 @@ fun HomeScreen(
                     )
                     Text(
                         when {
+                            snapshot == null -> "Проверяю состояние VPN…"
                             vpnActive && activeVpnClient != null -> "VPN: ${activeVpnClient!!.fullDisplayName}"
                             vpnActive && activeVpnPackage != null -> "VPN: $activeVpnPackage"
                             vpnActive -> "VPN активен"
@@ -281,14 +295,34 @@ fun HomeScreen(
                     Switch(
                         checked = isEnabled,
                         onCheckedChange = {
+                            if (shizukuStatus != ShizukuStatus.READY) {
+                                val current = snapshot ?: return@Switch
+                                if (current.active) host.startActivity(
+                                    ProtectionActionActivity.actionIntent(host, ProtectionAlerts.STOP, current)
+                                )
+                                return@Switch
+                            }
                             val vpnIntent = viewModel.getVpnPermissionIntent()
                             if (vpnIntent != null) { onRequestVpnPermission(vpnIntent); return@Switch }
-                            viewModel.toggleStealth()
+                            viewModel.toggleStealth(host.freezeConfirmation())
                         },
-                        enabled = true
+                        enabled = snapshot != null && (shizukuStatus == ShizukuStatus.READY || (vpnActive && !paused))
                     )
                 }
             }
+        }
+
+        if (!alertsEnabled) {
+            TextButton(onClick = {
+                host.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, host.packageName))
+            }) {
+                Text("Предупреждения о сбоях отключены. Открыть настройки уведомлений")
+            }
+        }
+        if (problems.isNotEmpty()) {
+            Text("Не все правила применены: " + problems.joinToString(", "),
+                color = MaterialTheme.colorScheme.error)
         }
 
         // Benchmark easter-egg (auto-hides after 3s)
@@ -515,7 +549,7 @@ fun HomeScreen(
                 frozenVersion = frozenVersion,
                 sortMode = homeSortMode,
                 searchQuery = searchQuery,
-                onClick = { pkg -> viewModel.launchWithVpn(pkg) },
+                onClick = { pkg -> viewModel.launchWithVpn(pkg, host.freezeConfirmation()) },
                 onLongClick = { pkg -> menuApp = pkg },
                 onAdd = { addingToGroup = AppGroup.LAUNCH_VPN }
             )
@@ -530,9 +564,24 @@ fun HomeScreen(
                 frozenVersion = frozenVersion,
                 sortMode = homeSortMode,
                 searchQuery = searchQuery,
-                onClick = { pkg -> viewModel.launchWithVpn(pkg) },
+                onClick = { pkg -> viewModel.launchWithVpn(pkg, host.freezeConfirmation()) },
                 onLongClick = { pkg -> menuApp = pkg },
                 onAdd = { addingToGroup = AppGroup.VPN_ONLY }
+            )
+
+            Spacer(Modifier.height(16.dp))
+            AppGroupSection(
+                title = stringResource(R.string.vpn_auto_label),
+                subtitle = stringResource(R.string.vpn_auto_description),
+                apps = vpnAutoApps,
+                tintColor = MaterialTheme.colorScheme.secondary,
+                viewModel = viewModel,
+                frozenVersion = frozenVersion,
+                sortMode = homeSortMode,
+                searchQuery = searchQuery,
+                onClick = { pkg -> viewModel.launchWithVpn(pkg, host.freezeConfirmation()) },
+                onLongClick = { pkg -> menuApp = pkg },
+                onAdd = { addingToGroup = AppGroup.VPN_AUTO_UNFREEZE }
             )
 
         // Recovery hint — only shown when there are disabled user apps on device
@@ -749,6 +798,11 @@ fun HomeScreen(
                     label = "Только VPN",
                     selected = currentGroup == AppGroup.VPN_ONLY,
                     onClick = { viewModel.setAppGroup(pkg, AppGroup.VPN_ONLY); dismissMenuSheet() }
+                )
+                GroupSelectionRow(
+                    label = stringResource(R.string.vpn_auto_label),
+                    selected = currentGroup == AppGroup.VPN_AUTO_UNFREEZE,
+                    onClick = { viewModel.setAppGroup(pkg, AppGroup.VPN_AUTO_UNFREEZE); dismissMenuSheet() }
                 )
                 GroupSelectionRow(
                     label = "Запуск с VPN",

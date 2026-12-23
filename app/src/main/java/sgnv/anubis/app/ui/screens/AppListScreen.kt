@@ -127,6 +127,7 @@ fun AppListScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     val noVpnCount = allApps.count { it.group == AppGroup.LOCAL }
     val autoUnfreezeCount = allApps.count { it.group == AppGroup.LOCAL_AUTO_UNFREEZE }
     val vpnOnlyCount = allApps.count { it.group == AppGroup.VPN_ONLY }
+    val vpnAutoCount = allApps.count { it.group == AppGroup.VPN_AUTO_UNFREEZE }
     val launchCount = allApps.count { it.group == AppGroup.LAUNCH_VPN }
 
     Column(
@@ -186,6 +187,7 @@ fun AppListScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                         noVpnCount,
                         autoUnfreezeCount,
                         vpnOnlyCount,
+                        vpnAutoCount,
                         launchCount
                     ),
                     style = MaterialTheme.typography.labelSmall,
@@ -262,6 +264,11 @@ fun AppListScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                     color = MaterialTheme.colorScheme.tertiary,
                     label = stringResource(R.string.app_list_legend_label_vpn_only),
                     description = stringResource(R.string.app_list_legend_desc_vpn_only)
+                )
+                LegendRow(
+                    color = MaterialTheme.colorScheme.secondary,
+                    label = stringResource(R.string.vpn_auto_label),
+                    description = stringResource(R.string.vpn_auto_description)
                 )
                 LegendRow(
                     color = MaterialTheme.colorScheme.primary,
@@ -465,6 +472,7 @@ private fun AppRow(
         AppGroup.LOCAL -> MaterialTheme.colorScheme.errorContainer
         AppGroup.LOCAL_AUTO_UNFREEZE -> MaterialTheme.colorScheme.secondaryContainer
         AppGroup.VPN_ONLY -> MaterialTheme.colorScheme.tertiaryContainer
+        AppGroup.VPN_AUTO_UNFREEZE -> MaterialTheme.colorScheme.secondaryContainer
         AppGroup.LAUNCH_VPN -> MaterialTheme.colorScheme.primaryContainer
         null -> MaterialTheme.colorScheme.surface
     }
@@ -525,6 +533,7 @@ private fun AppRow(
                     AppGroup.LOCAL -> stringResource(R.string.group_label_no_vpn)
                     AppGroup.LOCAL_AUTO_UNFREEZE -> stringResource(R.string.group_label_notify_short)
                     AppGroup.VPN_ONLY -> stringResource(R.string.app_list_group_badge_vpn_only)
+                    AppGroup.VPN_AUTO_UNFREEZE -> stringResource(R.string.vpn_auto_badge)
                     AppGroup.LAUNCH_VPN -> stringResource(R.string.group_label_with_vpn)
                     null -> stringResource(R.string.app_list_group_badge_none)
                 },
@@ -534,6 +543,7 @@ private fun AppRow(
                     AppGroup.LOCAL -> MaterialTheme.colorScheme.error
                     AppGroup.LOCAL_AUTO_UNFREEZE -> MaterialTheme.colorScheme.secondary
                     AppGroup.VPN_ONLY -> MaterialTheme.colorScheme.tertiary
+                    AppGroup.VPN_AUTO_UNFREEZE -> MaterialTheme.colorScheme.secondary
                     AppGroup.LAUNCH_VPN -> MaterialTheme.colorScheme.primary
                     null -> MaterialTheme.colorScheme.onSurfaceVariant
                 }

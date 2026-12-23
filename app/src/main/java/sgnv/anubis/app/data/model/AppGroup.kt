@@ -14,6 +14,8 @@ package sgnv.anubis.app.data.model
  * VPN_ONLY — "VPN only" group. Frozen when VPN is OFF.
  *            Only work through VPN.
  *
+ * VPN_AUTO_UNFREEZE — enabled automatically while a VPN is connected.
+ *
  * LAUNCH_VPN — "With VPN" group. Never frozen, but launching one
  *              triggers: freeze LOCAL → start VPN → open app.
  */
@@ -21,5 +23,6 @@ enum class AppGroup {
     LOCAL,
     LOCAL_AUTO_UNFREEZE,
     VPN_ONLY,
+    VPN_AUTO_UNFREEZE,
     LAUNCH_VPN
 }

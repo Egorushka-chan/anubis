@@ -70,21 +70,13 @@ class StealthVpnService : VpnService() {
         private const val TAG = "StealthVpnService"
         const val ACTION_DISCONNECT = "sgnv.anubis.app.FORCE_DISCONNECT_VPN"
 
-        /**
-         * Local-end IP for our dummy VPN. Picked from RFC 2544 benchmarking range
-         * (198.18.0.0/15) — reserved for inter-network test devices and never
-         * legitimately used by real VPN providers, so VpnMonitorService can identify
-         * our own dummy by inspecting LinkProperties.linkAddresses (works on all API
-         * levels, unlike NetworkCapabilities.getOwnerUid which is API 30+ and would
-         * crash with NoSuchMethodError on Android 10).
-         */
+        // Match this address only during a local disconnect. A real VPN can also
+        // use the RFC 2544 range, and Android 10 cannot report the owner UID.
         const val DUMMY_VPN_ADDRESS = "198.18.0.1"
 
         /**
          * True while our dummy VPN is being set up, is active, or has just been torn
-         * down and may still briefly appear in the system's network list. All VPN
-         * detection paths must ignore VPN transports while this flag is set, otherwise
-         * we'll treat our own force-disconnect VPN as an external VPN coming up.
+         * down and may still briefly appear in the system's network list.
          */
         @Volatile
         var dummyVpnInFlight: Boolean = false

@@ -4,8 +4,7 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import sgnv.anubis.app.AnubisApp
 import sgnv.anubis.app.R
@@ -31,6 +30,7 @@ class ShortcutActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        if (savedInstanceState != null) { finish(); return }
         val data = intent.data
         val isUrlLaunch = data?.scheme == URL_SCHEME
         val packageName = if (isUrlLaunch) data.host else intent.getStringExtra(EXTRA_PACKAGE)
@@ -45,8 +45,8 @@ class ShortcutActivity : ComponentActivity() {
         // Shortcut launches must use the same selected VPN client as the main app UI.
         val client = AppSettings.loadSelectedVpnClient(this)
 
-        CoroutineScope(Dispatchers.Main).launch {
-            val unavailableRes = shizukuUnavailableMessageRes(shizukuManager.status.value)
+        lifecycleScope.launch {
+            val unavailableRes = shizukuUnavailableMessageRes(shizukuManager.awaitInitialStatus())
             if (unavailableRes != null) {
                 Toast.makeText(this@ShortcutActivity, getString(unavailableRes), Toast.LENGTH_SHORT).show()
                 finish()
@@ -106,11 +106,14 @@ class ShortcutActivity : ComponentActivity() {
                     } ?: client
                     orchestrator.launchLocal(packageName, stopClient, detectedPkg)
                 }
-                AppGroup.VPN_ONLY, AppGroup.LAUNCH_VPN -> {
-                    orchestrator.launchWithVpn(packageName, client)
+                AppGroup.VPN_ONLY, AppGroup.VPN_AUTO_UNFREEZE, AppGroup.LAUNCH_VPN -> {
+                    orchestrator.launchWithVpn(packageName, client, freezeConfirmation())
                 }
             }
 
+            orchestrator.lastError.value?.let {
+                Toast.makeText(this@ShortcutActivity, it, Toast.LENGTH_LONG).show()
+            }
             finish()
         }
     }
