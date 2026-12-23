@@ -363,7 +363,7 @@ fun AppListScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                             if (app.group == null && !prefs.getBoolean("seen_first_add_warning", false)) {
                                 pendingFirstAdd = app.packageName
                             } else {
-                                viewModel.cycleAppGroup(app.packageName)
+                                viewModel.cycleAppGroup(app.packageName, app.group)
                             }
                         }
                     )
@@ -393,7 +393,7 @@ fun AppListScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
             confirmButton = {
                 TextButton(onClick = {
                     prefs.edit { putBoolean("seen_first_add_warning", true) }
-                    viewModel.cycleAppGroup(pkg)
+                    viewModel.cycleAppGroup(pkg, null)
                     dismissFirstAddDialog()
                 }) { Text(stringResource(R.string.common_add)) }
             },

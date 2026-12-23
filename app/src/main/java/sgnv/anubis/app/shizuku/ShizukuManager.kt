@@ -221,22 +221,14 @@ class ShizukuManager(private val packageManager: PackageManager) {
             }
         } ?: Result.failure(RuntimeException("unfreezeApp timed out: $packageName"))
 
-    fun isAppFrozen(packageName: String): Boolean {
-        return try {
-            val info = packageManager.getApplicationInfo(packageName, 0)
-            !info.enabled
-        } catch (e: PackageManager.NameNotFoundException) {
-            false
-        }
-    }
+    fun isAppFrozen(packageName: String): Boolean = appEnabled(packageName) == false
 
-    fun isAppInstalled(packageName: String): Boolean {
-        return try {
-            packageManager.getApplicationInfo(packageName, 0)
-            true
-        } catch (e: PackageManager.NameNotFoundException) {
-            false
-        }
+    fun isAppInstalled(packageName: String): Boolean = appEnabled(packageName) != null
+
+    internal fun appEnabled(packageName: String): Boolean? = try {
+        packageManager.getApplicationInfo(packageName, PackageManager.MATCH_DISABLED_COMPONENTS).enabled
+    } catch (e: PackageManager.NameNotFoundException) {
+        null
     }
 
     /**

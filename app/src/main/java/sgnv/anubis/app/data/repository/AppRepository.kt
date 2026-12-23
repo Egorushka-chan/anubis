@@ -38,15 +38,6 @@ class AppRepository(
         dao.delete(packageName)
     }
 
-    /** Cycle through groups: none → LOCAL → LOCAL_AUTO_UNFREEZE → VPN_ONLY → VPN_AUTO_UNFREEZE → LAUNCH_VPN → none */
-    suspend fun cycleGroup(packageName: String, vpnConfirmed: Boolean = false): Boolean {
-        val current = getAppGroup(packageName)
-        val next = AppGroup.entries.getOrNull((current?.ordinal ?: -1) + 1)
-        if (next != null) return setAppGroup(packageName, next, vpnConfirmed)
-        removeApp(packageName)
-        return true
-    }
-
     suspend fun autoSelectRestricted(): Int =
         addRestrictedApps(getInstalledPackageNames(), dao::insertNew)
 

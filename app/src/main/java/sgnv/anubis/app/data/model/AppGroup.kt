@@ -26,3 +26,6 @@ enum class AppGroup {
     VPN_AUTO_UNFREEZE,
     LAUNCH_VPN
 }
+
+/** A null target goes through the same removal flow as the home menu. */
+internal fun AppGroup?.nextGroup(): AppGroup? = AppGroup.entries.getOrNull((this?.ordinal ?: -1) + 1)

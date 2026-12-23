@@ -15,6 +15,7 @@ import org.robolectric.annotation.Config
 import sgnv.anubis.app.data.db.AppDatabase
 import sgnv.anubis.app.data.model.AppGroup
 import sgnv.anubis.app.data.model.ManagedApp
+import sgnv.anubis.app.data.model.nextGroup
 import sgnv.anubis.app.data.repository.AppRepository
 import sgnv.anubis.app.settings.AppSettings
 import sgnv.anubis.app.shizuku.ShizukuManager
@@ -142,7 +143,7 @@ class BackupRepositoryTest {
         val apps = AppRepository(dao, context)
         for (pkg in blocked) {
             dao.insert(ManagedApp(pkg, AppGroup.LOCAL))
-            assertFalse(apps.cycleGroup(pkg, vpnConfirmed = true))
+            assertFalse(apps.setAppGroup(pkg, apps.getAppGroup(pkg).nextGroup()!!, vpnConfirmed = true))
             assertEquals(AppGroup.LOCAL, apps.getAppGroup(pkg))
             assertTrue(shizuku.freezeApp(pkg).exceptionOrNull() is IllegalArgumentException)
             apps.removeApp(pkg)
@@ -150,23 +151,16 @@ class BackupRepositoryTest {
         }
     }
 
-    @Test fun directAndCycleAssignmentsNeedTheSamePermission() = runBlocking {
+    @Test fun assignmentsEnforceProtectionForEveryGroup() = runBlocking {
         val apps = AppRepository(dao, RuntimeEnvironment.getApplication())
         for (pkg in blocked) {
-            assertFalse(apps.cycleGroup(pkg, vpnConfirmed = true))
             for (group in AppGroup.entries) assertFalse(apps.setAppGroup(pkg, group, vpnConfirmed = true))
             assertNull(dao.get(pkg))
         }
-        assertFalse(apps.cycleGroup(client))
-        assertFalse(apps.setAppGroup(client, AppGroup.LOCAL))
-        assertTrue(apps.cycleGroup(client, vpnConfirmed = true))
-        assertTrue(apps.setAppGroup(client, AppGroup.VPN_ONLY, vpnConfirmed = true))
-        assertEquals(AppGroup.VPN_ONLY, dao.get(client)?.group)
         for (group in AppGroup.entries) {
-            assertTrue(apps.cycleGroup("user.app"))
-            assertEquals(group, dao.get("user.app")?.group)
+            assertFalse(apps.setAppGroup(client, group))
+            assertTrue(apps.setAppGroup(client, group, vpnConfirmed = true))
+            assertEquals(group, dao.get(client)?.group)
         }
-        assertTrue(apps.cycleGroup("user.app"))
-        assertNull(dao.get("user.app"))
     }
 }

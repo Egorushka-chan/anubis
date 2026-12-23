@@ -26,6 +26,16 @@
     <string name="add_app_sheet_group_quoted">«%1$s»</string>
     <string name="add_app_sheet_add_to_prefix">Добавить в</string>
 
+    <string name="group_removal_title">Убрать из группы?</string>
+    <string name="group_removal_message">Приложение «%1$s» отключено. Если убрать его без разморозки, оно останется отключённым в Android. Включить его придётся вручную.</string>
+    <string name="group_removal_vpn_on">VPN включён. После разморозки приложение сможет выйти в сеть через VPN.</string>
+    <string name="group_removal_vpn_off">VPN выключен. После разморозки приложение сможет выйти в сеть напрямую.</string>
+    <string name="group_removal_vpn_unknown">Не удалось проверить VPN. После разморозки приложение сможет выйти в сеть как через VPN, так и напрямую.</string>
+    <string name="group_removal_unfreeze">Разморозить и убрать</string>
+    <string name="group_removal_keep">Убрать без разморозки</string>
+    <string name="group_removal_failed">Не удалось подтвердить разморозку. Приложение осталось в группе. Проверьте доступ к Shizuku и повторите попытку.</string>
+    <string name="group_removal_error">Не удалось убрать приложение из группы. Повторите попытку.</string>
+
     <string name="app_list_auto_select">Авто-выбор</string>
     <string name="app_list_auto_warning_text">Anubis добавит известные российские приложения без группы в «Без VPN». Существующие назначения сохранятся. Если VPN уже включён и защита активна, новые приложения сразу заморозятся.\n\nПри заморозке большинство лаунчеров уберут иконки с рабочего стола. Приложения и данные сохранятся, но после разморозки ярлыки придётся расставить заново.\n\nМассовая разморозка доступна в разделе «Восстановление» в настройках.</string>
     <string name="app_list_auto_warning_title">Перед заморозкой</string>

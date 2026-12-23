@@ -14,8 +14,12 @@ import sgnv.anubis.app.data.model.AppGroup
 import sgnv.anubis.app.data.model.InstalledAppInfo
 import sgnv.anubis.app.data.model.ManagedApp
 import sgnv.anubis.app.data.model.NetworkInfo
+import sgnv.anubis.app.data.model.nextGroup
 import sgnv.anubis.app.policy.FreezeSafetyPolicy
 import sgnv.anubis.app.service.FreezeConfirmation
+import sgnv.anubis.app.service.GroupRemoval
+import sgnv.anubis.app.service.RemovalChoice
+import sgnv.anubis.app.service.RemovalPrompt
 import sgnv.anubis.app.service.ShortcutActivity
 import sgnv.anubis.app.service.StealthState
 import sgnv.anubis.app.service.StealthVpnService
@@ -37,6 +41,7 @@ import androidx.core.content.edit
 import android.graphics.Canvas
 import android.graphics.drawable.Icon
 import android.graphics.drawable.AdaptiveIconDrawable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -282,9 +287,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isAppFrozen(packageName: String): Boolean = shizukuManager.isAppFrozen(packageName)
 
-    fun removeFromGroup(packageName: String) {
+    private val removal = GroupRemoval(
+        repository, shizukuManager::appEnabled,
+        vpnActive = { vpnClientManager.refreshVpnState()?.active },
+        unfreeze = { pkg ->
+            shizukuManager.refreshStatus()
+            shizukuStatus.value == ShizukuStatus.READY && shizukuManager.unfreezeApp(pkg).isSuccess
+        },
+    )
+    private val _pendingRemoval = MutableStateFlow<RemovalPrompt?>(null)
+    internal val pendingRemoval: StateFlow<RemovalPrompt?> = _pendingRemoval
+
+    fun removeFromGroup(packageName: String, expectedGroup: AppGroup? = null) =
+        performRemoval { removal.request(packageName, expectedGroup) }
+
+    internal fun dismissRemoval() { _pendingRemoval.value = null }
+
+    internal fun confirmRemoval(prompt: RemovalPrompt, choice: RemovalChoice) {
+        if (!_pendingRemoval.compareAndSet(prompt, null)) return
+        performRemoval { removal.confirm(prompt, choice) }
+    }
+
+    private fun performRemoval(action: suspend () -> RemovalPrompt?) {
         viewModelScope.launch {
-            repository.removeApp(packageName)
+            try {
+                val prompt = withContext(Dispatchers.IO) { app.groupOpMutex.withLock { action() } }
+                if (prompt != null) {
+                    _pendingRemoval.value = prompt
+                    return@launch
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.e(TAG, "Group removal failed", e)
+                _toastMessages.tryEmit(app.getString(R.string.group_removal_error))
+            }
             loadInstalledApps()
             loadGroupedApps()
         }
@@ -359,7 +396,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    internal data class Assignment(val packages: List<String>, val group: AppGroup?, val showCount: Boolean) {
+    internal data class Assignment(val packages: List<String>, val group: AppGroup, val showCount: Boolean) {
         val blocked = packages.filter { FreezeSafetyPolicy.decision(it) == FreezeSafetyPolicy.Decision.BLOCK }
         val clients = packages.filter { FreezeSafetyPolicy.decision(it) == FreezeSafetyPolicy.Decision.CONFIRM_VPN }
         val hasSafeApps = packages.size > blocked.size + clients.size
@@ -368,7 +405,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingAssignment = MutableStateFlow<Assignment?>(null)
     internal val pendingAssignment: StateFlow<Assignment?> = _pendingAssignment
 
-    fun cycleAppGroup(packageName: String) = requestAssignment(Assignment(listOf(packageName), null, false))
+    fun cycleAppGroup(packageName: String, current: AppGroup?) {
+        val next = current.nextGroup()
+        if (next == null) removeFromGroup(packageName, current)
+        else setAppGroup(packageName, next)
+    }
 
     fun setAppGroup(packageName: String, group: AppGroup) =
         requestAssignment(Assignment(listOf(packageName), group, false))
@@ -394,9 +435,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun applyAssignment(request: Assignment, vpnConfirmed: Boolean) {
         viewModelScope.launch {
-            val count = request.packages.count { pkg ->
-                if (request.group == null) repository.cycleGroup(pkg, vpnConfirmed)
-                else repository.setAppGroup(pkg, request.group, vpnConfirmed)
+            val count = app.groupOpMutex.withLock {
+                request.packages.count { pkg -> repository.setAppGroup(pkg, request.group, vpnConfirmed) }
             }
             if (count == 0) return@launch
             if (request.showCount) _toastMessages.tryEmit(app.getString(R.string.add_app_sheet_added_count, count))

@@ -36,6 +36,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.flow.collectLatest
 import sgnv.anubis.app.ui.screens.AppListScreen
 import sgnv.anubis.app.ui.screens.AssignmentDialog
+import sgnv.anubis.app.ui.screens.GroupRemovalDialog
 import sgnv.anubis.app.ui.screens.HomeScreen
 import sgnv.anubis.app.ui.screens.LogScreen
 import sgnv.anubis.app.ui.screens.RecoveryScreen
@@ -99,6 +100,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 AssignmentDialog(viewModel)
+                GroupRemovalDialog(viewModel)
                 val report by viewModel.importReport.collectAsState()
                 report?.let { message ->
                     AlertDialog(
