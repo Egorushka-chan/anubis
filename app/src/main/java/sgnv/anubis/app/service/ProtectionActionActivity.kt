@@ -12,7 +12,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.filterNotNull
-import sgnv.anubis.app.vpn.VpnClientType
 import kotlinx.coroutines.withContext
 import sgnv.anubis.app.AnubisApp
 import sgnv.anubis.app.settings.AppSettings
@@ -106,14 +105,7 @@ class ProtectionActionActivity : ComponentActivity() {
             action == ProtectionAlerts.RETRY -> app.orchestrator.reconcile()
             toggle && !network.active -> app.orchestrator.enable(AppSettings.loadSelectedVpnClient(this), freezeConfirmation())
             network.active && (toggle || action == ProtectionAlerts.STOP) -> {
-                manager.detectActiveVpnClient()
-                val pkg = manager.activeVpnPackage.value
-                val client = AppSettings.loadSelectedVpnClient(this, pkg)
-                if ((!toggle || status != ShizukuStatus.READY) && pkg == null && client.knownType != VpnClientType.KARING) {
-                    Toast.makeText(this, "Отключите VPN в приложении клиента", Toast.LENGTH_LONG).show()
-                    return
-                }
-                app.orchestrator.disable(client, pkg, network.handle)
+                app.orchestrator.disable(network.handle)
             }
         }
         app.orchestrator.lastError.value?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }

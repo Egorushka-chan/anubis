@@ -272,12 +272,16 @@ class StealthOrchestrator(
                 else "VPN не подключён. Приложение не запущено.")
     }
 
-    suspend fun disable(client: SelectedVpnClient, detectedPackage: String?, expected: Long? = null): Boolean =
+    suspend fun disable(expected: Long?): Boolean =
         switch(StealthState.DISABLING, TOTAL_OP_TIMEOUT_MS) {
             val snapshot = vpnClientManager.refreshVpnState() ?: return@switch errorMessage("Не удалось проверить VPN.")
-            if (expected != null && expected != snapshot.handle) return@switch false
+            val handle = expected ?: return@switch false
+            if (handle != snapshot.handle) return@switch false
+            val owner = vpnClientManager.ownerForStop(handle)
+                ?: return@switch errorMessage("Не удалось подтвердить владельца VPN. Отключите VPN в приложении клиента.")
+            val client = AppSettings.loadSelectedVpnClient(context, owner)
             _progressText.value = "Отключаю VPN…"
-            val stopped = !snapshot.active || stopVpn(client, detectedPackage, snapshot.handle!!)
+            val stopped = stopVpn(client, owner, handle)
             _state.value = StealthState.UNFREEZING
             reconcile(explicit = true)
             if (!stopped || vpnClientManager.refreshVpnState()?.active != false) {
@@ -297,10 +301,10 @@ class StealthOrchestrator(
         launchChecked(packageName, needsVpn = true)
     }
 
-    suspend fun launchLocal(packageName: String, vpnClient: SelectedVpnClient, detectedPackage: String?) {
+    suspend fun launchLocal(packageName: String) {
         _lastError.value = null
         val network = vpnClientManager.refreshVpnState() ?: return
-        if (network.active && !disable(vpnClient, detectedPackage, network.handle)) return
+        if (network.active && !disable(network.handle)) return
         launchChecked(packageName, needsVpn = false)
     }
 
@@ -346,7 +350,7 @@ class StealthOrchestrator(
         _frozenVersion.value++
     }
 
-    private suspend fun stopVpn(client: SelectedVpnClient, detectedPackage: String?, handle: Long): Boolean {
+    private suspend fun stopVpn(client: SelectedVpnClient, detectedPackage: String, handle: Long): Boolean {
         if (vpnClientManager.refreshVpnState()?.handle != handle) return false
         if (client.knownType == VpnClientType.KARING) {
             // Karing can authenticate this sender. Do not force-stop another client's tunnel.
@@ -374,7 +378,7 @@ class StealthOrchestrator(
 
         // Step 3: Force-stop the detected VPN app
         if (vpnClientManager.refreshVpnState()?.handle != handle) return false
-        val pkg = detectedPackage ?: client.packageName
+        val pkg = detectedPackage
         shizukuManager.forceStopApp(pkg)
             .also { logShizukuFailure("stopVpn.forceStopApp", pkg, it) }
         val stopped = waitForVpnOff(VPN_OFF_WAIT_AFTER_FORCE_STOP_MS)

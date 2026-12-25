@@ -66,16 +66,10 @@ class ShortcutActivity : ComponentActivity() {
     }
 
     private suspend fun launchManaged(app: AnubisApp, packageName: String, group: AppGroup) {
-        val manager = app.vpnClientManager
         val client = AppSettings.loadSelectedVpnClient(this)
         when (group) {
             AppGroup.LOCAL, AppGroup.LOCAL_AUTO_UNFREEZE -> {
-                manager.refreshVpnState()
-                manager.detectActiveVpnClient()
-                val detectedPkg = manager.activeVpnPackage.value
-                val owner = manager.activeVpnClient.value?.packageName ?: detectedPkg
-                val stopClient = owner?.let { AppSettings.loadSelectedVpnClient(this, it) } ?: client
-                app.orchestrator.launchLocal(packageName, stopClient, detectedPkg)
+                app.orchestrator.launchLocal(packageName)
             }
             AppGroup.VPN_ONLY, AppGroup.VPN_AUTO_UNFREEZE, AppGroup.LAUNCH_VPN -> {
                 app.orchestrator.launchWithVpn(packageName, client, freezeConfirmation())

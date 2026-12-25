@@ -249,18 +249,22 @@ class VpnClientManager(
     // VPNs in the list. Exclude only our temporary interface, never the real VPN.
     private fun readVpn(exclude: Network?): VpnSnapshot? {
         return try {
+            val candidates = mutableListOf<Long>()
+            var unknownProfile = false
+            val active = connectivity.activeNetwork?.networkHandle
             for (network in connectivity.allNetworks) {
                 if (network == exclude) continue
                 val caps = connectivity.getNetworkCapabilities(network) ?: continue
                 if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
-                if (Build.VERSION.SDK_INT >= 30 && caps.ownerUid == android.os.Process.myUid()) continue
+                if (Build.VERSION.SDK_INT >= 30 && caps.ownerUid > 0 && !externalOwner(caps.ownerUid)) continue
                 val links = connectivity.getLinkProperties(network) ?: return null
                 if (StealthVpnService.dummyVpnInFlight && links.linkAddresses.any {
                         it.prefixLength == 32 && it.address.hostAddress == StealthVpnService.DUMMY_VPN_ADDRESS
                     }) continue
-                return VpnSnapshot(network.networkHandle)
+                if (Build.VERSION.SDK_INT < 30 || caps.ownerUid <= 0) unknownProfile = true
+                candidates += network.networkHandle
             }
-            VpnSnapshot(null)
+            chooseVpn(candidates, active, unknownProfile)
         } catch (e: Exception) {
             AppLogger.e(TAG, "VPN state unavailable", e)
             null
@@ -293,32 +297,30 @@ class VpnClientManager(
      * 1. Shell: dumpsys connectivity — grep "Transports: VPN" and extract OwnerUid
      * 2. Shell: check which known client has a foreground service
      */
-    private suspend fun getVpnOwnerPackage(handle: Long): String? {
+    private suspend fun getVpnOwnerPackage(handle: Long): String? =
+        exactOwner(handle) ?: getVpnOwnerByForegroundService()
+
+    private fun externalOwner(uid: Int): Boolean =
+        uid != android.os.Process.myUid() &&
+            android.os.UserHandle.getUserHandleForUid(uid) == android.os.Process.myUserHandle()
+
+    internal suspend fun ownerForStop(handle: Long): String? =
+        verifiedOwner(handle, ::exactOwner) { refreshVpnState()?.handle }
+
+    private suspend fun exactOwner(handle: Long): String? {
         if (Build.VERSION.SDK_INT >= 30) {
             val uid = runCatching {
                 connectivity.getNetworkCapabilities(Network.fromNetworkHandle(handle))?.ownerUid
             }.getOrNull()
-            if (uid != null && uid > 0 && uid != android.os.Process.myUid()) {
+            if (uid != null && uid > 0) {
+                if (!externalOwner(uid)) return null
                 context.packageManager.getPackagesForUid(uid)?.singleOrNull()?.let { return it }
             }
         }
-        // Strategy 1: dumpsys connectivity — authoritative, works for ANY app
-        val dumpsysResult = getVpnOwnerByDumpsys(handle)
-        if (dumpsysResult != null) return dumpsysResult
-
-        // Strategy 2: check foreground services of known clients
-        val fgResult = getVpnOwnerByForegroundService()
-        if (fgResult != null) return fgResult
-
-        return null
+        return getVpnOwnerByDumpsys(handle)
     }
 
     private suspend fun getVpnOwnerByDumpsys(handle: Long): String? {
-        // Exclude our own dummy VPN (StealthVpnService) from OwnerUid candidates —
-        // otherwise after disable() dumpsys can still list our dummy first and we'd
-        // report ourselves as the active external VPN client.
-        val myUid = android.os.Process.myUid()
-
         // Modern Android can list WIFI|VPN or CELLULAR|VPN. Match the handle
         // of this exact network rather than the next UID after a VPN request.
         val uidStr = shizukuManager.runCommandWithOutput(
@@ -326,22 +328,13 @@ class VpnClientManager(
             "dumpsys connectivity 2>/dev/null | grep -F 'handle{$handle}' | " +
                 "grep -oE 'OwnerUid: [0-9]+' | head -1 | grep -oE '[0-9]+'"
         )
-        var uid = uidStr?.trim()?.toIntOrNull()
-        if (uid == null && Build.VERSION.SDK_INT <= 30) {
-            // Older NetworkAgentInfo omits the handle.
-            uid = shizukuManager.runCommandWithOutput(
-                "sh", "-c",
-                "dumpsys connectivity 2>/dev/null | grep -E 'type: VPN|Transports: [A-Z_|]*VPN' | " +
-                    "grep -oE 'OwnerUid: [0-9]+' | head -1 | grep -oE '[0-9]+'"
-            )?.trim()?.toIntOrNull()
-        }
-
-        if (uid != null && uid > 0 && uid != myUid) {
+        val uid = uidStr?.trim()?.toIntOrNull()
+        if (uid != null && uid > 0 && externalOwner(uid)) {
             val pkgOutput = shizukuManager.runCommandWithOutput(
                 "sh", "-c",
-                "pm list packages --uid $uid 2>/dev/null | head -1"
+                "pm list packages --uid $uid 2>/dev/null"
             )?.trim()
-            val pkg = pkgOutput?.removePrefix("package:")?.split("\\s+".toRegex())?.firstOrNull()?.trim()
+            val pkg = pkgOutput?.lines()?.singleOrNull()?.removePrefix("package:")?.split("\\s+".toRegex())?.firstOrNull()?.trim()
             // Second line of defense: if the resolved package is ours anyway
             // (shared UID, unexpected dumpsys formatting), drop it.
             if (!pkg.isNullOrBlank() && pkg != context.packageName) return pkg
@@ -375,3 +368,16 @@ class VpnClientManager(
         private const val LAUNCH_INTENT_POLL_TIMEOUT_MS = 1_500L
     }
 }
+
+internal fun chooseVpn(handles: List<Long>, active: Long?, unknownProfile: Boolean): VpnSnapshot? = when {
+    handles.isEmpty() -> VpnSnapshot(null)
+    active != null && active in handles -> VpnSnapshot(active)
+    !unknownProfile && handles.size == 1 -> VpnSnapshot(handles.single())
+    else -> null
+}
+
+internal suspend fun verifiedOwner(
+    expected: Long,
+    resolve: suspend (Long) -> String?,
+    current: () -> Long?,
+): String? = resolve(expected)?.takeIf { current() == expected }

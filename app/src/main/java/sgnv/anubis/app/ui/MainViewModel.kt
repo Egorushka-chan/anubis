@@ -223,9 +223,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (!network.active) {
                 orchestrator.enable(_selectedVpnClient.value, confirm)
             } else {
-                vpnClientManager.detectActiveVpnClient()
-                val pkg = vpnClientManager.activeVpnPackage.value
-                orchestrator.disable(AppSettings.loadSelectedVpnClient(app, pkg), pkg, network.handle)
+                orchestrator.disable(network.handle)
             }
         }
     }
@@ -240,10 +238,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun launchLocal(packageName: String) {
         if (!ensureShizukuReadyForAction()) return
         viewModelScope.launch {
-            vpnClientManager.refreshVpnState()
-            vpnClientManager.detectActiveVpnClient()
-            val pkg = vpnClientManager.activeVpnPackage.value
-            orchestrator.launchLocal(packageName, AppSettings.loadSelectedVpnClient(app, pkg), pkg)
+            orchestrator.launchLocal(packageName)
         }
     }
 
