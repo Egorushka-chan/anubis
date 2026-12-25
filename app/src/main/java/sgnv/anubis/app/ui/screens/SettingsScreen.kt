@@ -1,7 +1,12 @@
 package sgnv.anubis.app.ui.screens
 
+import android.app.NotificationManager
+import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -38,6 +43,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import sgnv.anubis.app.AnubisApp
 import sgnv.anubis.app.R
 import sgnv.anubis.app.data.backup.ImportMode
 import sgnv.anubis.app.shizuku.SHIZUKU_PACKAGE
@@ -83,10 +89,8 @@ fun SettingsScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Фоновый мониторинг VPN", style = typography.bodyMedium)
                     Text(
-                        "Постоянное уведомление, чтобы Android не выгружал Anubis из памяти. " +
-                            "Без него реакции на включение/выключение VPN могут срабатывать с задержкой " +
-                            "или не срабатывать вовсе, пока приложение закрыто. Отключать реакции — " +
-                            "это «Приостановить Anubis» ниже, не этот переключатель.",
+                        "Фоновая служба помогает Anubis реагировать на смену VPN, когда приложение закрыто. " +
+                            "Чтобы отключить реакции, выберите «Приостановить Anubis» ниже.",
                         style = typography.bodySmall,
                         color = colorScheme.onSurfaceVariant
                     )
@@ -96,6 +100,7 @@ fun SettingsScreen(
                     onCheckedChange = { viewModel.setBackgroundMonitoring(it) }
                 )
             }
+            MonitorNotificationSettings()
         }
 
         Spacer(Modifier.height(12.dp))
@@ -514,4 +519,48 @@ private object SettingsScreenConstants {
     const val SHIZUKU_DOWNLOAD_URL = "https://shizuku.rikka.app/download/"
     const val GITHUB_URL = "https://github.com/Egorushka-chan/anubis"
     const val TELEGRAM_URL = "https://t.me/anubis_app"
+}
+
+internal fun monitorSettingsIntent(context: Context) =
+    Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        .putExtra(Settings.EXTRA_CHANNEL_ID, AnubisApp.CHANNEL_ID)
+
+internal fun monitorNotificationStatus(manager: NotificationManager): String {
+    if (!manager.areNotificationsEnabled()) return "Все уведомления Anubis отключены"
+    return when (manager.getNotificationChannel(AnubisApp.CHANNEL_ID)?.importance) {
+        null -> "Канал мониторинга недоступен"
+        NotificationManager.IMPORTANCE_NONE -> "Уведомление мониторинга отключено"
+        else -> "Уведомление мониторинга разрешено"
+    }
+}
+
+@Composable
+private fun MonitorNotificationSettings() {
+    val context = LocalContext.current
+    val manager = context.getSystemService(NotificationManager::class.java)
+    var status by remember(manager) { mutableStateOf(monitorNotificationStatus(manager)) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        status = monitorNotificationStatus(manager)
+    }
+
+    Column(Modifier.padding(horizontal = 16.dp)) {
+        Text(status, style = typography.bodyMedium)
+        Text(
+            "Android требует уведомление для фоновой службы. Если система позволяет, " +
+                "отключите только канал «VPN Stealth Monitor». Мониторинг продолжится, " +
+                "но Android может по-прежнему показывать работающую службу.",
+            style = typography.bodySmall,
+            color = colorScheme.onSurfaceVariant
+        )
+        TextButton(onClick = {
+            try {
+                launcher.launch(monitorSettingsIntent(context))
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(context, "Откройте уведомления Anubis в настройках Android", Toast.LENGTH_LONG).show()
+            }
+        }) {
+            Text("Настроить уведомление в Android")
+        }
+    }
 }
