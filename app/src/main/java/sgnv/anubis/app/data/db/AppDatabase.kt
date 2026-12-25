@@ -1,6 +1,7 @@
 package sgnv.anubis.app.data.db
 
 import android.content.Context
+import androidx.room.AutoMigration
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -24,7 +25,8 @@ class AppGroupConverter {
     }
 }
 
-@Database(entities = [ManagedApp::class], version = 3, exportSchema = false)
+@Database(entities = [ManagedApp::class], version = 4, exportSchema = true,
+    autoMigrations = [AutoMigration(from = 3, to = 4)])
 @TypeConverters(AppGroupConverter::class)
 abstract class AppDatabase : RoomDatabase() {
 
@@ -41,7 +43,6 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "vpn_stealth.db"
                 )
-                    .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }
             }

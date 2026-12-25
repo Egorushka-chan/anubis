@@ -12,6 +12,8 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+ksp { arg("room.schemaLocation", "$projectDir/schemas") }
+
 android {
     namespace = "sgnv.anubis.app"
     compileSdk = 34
