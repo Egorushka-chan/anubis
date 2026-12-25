@@ -22,8 +22,8 @@ android {
         applicationId = "sgnv.anubis.app"
         minSdk = 29
         targetSdk = 34
-        versionCode = 12
-        versionName = "0.1.7-beta.1"
+        versionCode = 13
+        versionName = "0.1.7-beta.2"
         buildConfigField("boolean", "IS_NIGHTLY", "false")
         buildConfigField("String", "NIGHTLY_SHA", "\"\"")
     }
